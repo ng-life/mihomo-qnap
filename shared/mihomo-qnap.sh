@@ -99,10 +99,10 @@ start_service() {
     chmod 600 "$PID_FILE"
     COUNT=0
     while [ "$COUNT" -lt 15 ]; do
-        if ! identity_matches || ! kill -0 "$MIHOMO_PID" 2>/dev/null; then
+        if ! kill -0 "$MIHOMO_PID" 2>/dev/null; then
             break
         fi
-        if health_ready; then
+        if identity_matches && health_ready; then
             echo "$QPKG_NAME started with PID $MIHOMO_PID."
             return 0
         fi

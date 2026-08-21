@@ -4,8 +4,14 @@ set -euo pipefail
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 test_root="$(mktemp -d /tmp/mihomo-qnap-smoke.XXXXXX)"
 cleanup() {
+  status=$?
+  if [[ "$status" -ne 0 && -f "$test_root/var/mihomo.log" ]]; then
+    echo "Mihomo smoke-test log:" >&2
+    sed -n '1,200p' "$test_root/var/mihomo.log" >&2
+  fi
   QPKG_ROOT_OVERRIDE="$test_root" "$test_root/mihomo-qnap.sh" stop >/dev/null 2>&1 || true
   find "$test_root" -depth -delete 2>/dev/null || true
+  return "$status"
 }
 trap cleanup EXIT
 
