@@ -1,0 +1,7 @@
+/build/
+/shared/var/ui/
+/shared/licenses/MiHoMo-LICENSE
+/shared/licenses/ZASHBOARD-LICENSE
+/x86_64/bin/mihomo
+*.qpkg
+*.qpkg.md5
