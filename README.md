@@ -25,8 +25,8 @@ credentials. Read them over an authenticated SSH session:
 
 ```sh
 QPKG_ROOT="$(/sbin/getcfg mihomo-qnap Install_Path -f /etc/config/qpkg.conf)"
-sudo cat "$QPKG_ROOT/var/admin-auth.txt"
-sudo cat "$QPKG_ROOT/var/controller-secret.txt"
+sudo cat "$QPKG_ROOT/var/private/admin-auth.txt"
+sudo cat "$QPKG_ROOT/var/private/controller-secret.txt"
 ```
 
 Use `admin-auth.txt` for the manager's browser HTTP Basic prompt. After a valid

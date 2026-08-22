@@ -139,6 +139,12 @@
 pkg_post_install(){
     if [ -n "$SYS_QPKG_DIR" ] && [ -d "$SYS_QPKG_DIR" ]; then
         /bin/chown -R 0:0 "$SYS_QPKG_DIR" || err_log "Cannot normalize QPKG ownership"
-        /bin/chmod 700 "$SYS_QPKG_DIR/var" || err_log "Cannot protect QPKG runtime directory"
+        /usr/bin/find "$SYS_QPKG_DIR" -type d -exec /bin/chmod 755 {} \; || err_log "Cannot normalize QPKG directory modes"
+        /usr/bin/find "$SYS_QPKG_DIR" -type f -exec /bin/chmod 755 {} \; || err_log "Cannot normalize QPKG file modes"
+
+        if [ -d "$SYS_QPKG_DIR/var/private" ]; then
+            /usr/bin/find "$SYS_QPKG_DIR/var/private" -type d -exec /bin/chmod 700 {} \; || err_log "Cannot protect private directories"
+            /usr/bin/find "$SYS_QPKG_DIR/var/private" -type f -exec /bin/chmod 600 {} \; || err_log "Cannot protect private files"
+        fi
     fi
 }

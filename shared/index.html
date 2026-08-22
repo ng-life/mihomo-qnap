@@ -74,7 +74,7 @@
     <section class="card">
       <h2>安全信息</h2>
       <p class="help">管理页使用首次启动随机生成的 HTTP Basic 凭据。Zashboard 使用独立控制器密钥，两者都不会由 API 返回。</p>
-      <div class="warning">通过 SSH 读取凭据：<br><code>sudo cat &lt;Install_Path&gt;/var/admin-auth.txt</code><br><code>sudo cat &lt;Install_Path&gt;/var/controller-secret.txt</code></div>
+      <div class="warning">通过 SSH 读取凭据：<br><code>sudo cat &lt;Install_Path&gt;/var/private/admin-auth.txt</code><br><code>sudo cat &lt;Install_Path&gt;/var/private/controller-secret.txt</code></div>
       <p id="error" class="help" style="margin-top:14px"></p>
     </section>
   </main>

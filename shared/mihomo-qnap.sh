@@ -8,8 +8,9 @@ else
     QPKG_ROOT="$(/sbin/getcfg "$QPKG_NAME" Install_Path -f "$CONF")"
 fi
 DATA_DIR="$QPKG_ROOT/var"
-PID_FILE="$DATA_DIR/manager.pid"
-LOG_FILE="$DATA_DIR/manager.log"
+PRIVATE_DIR="$DATA_DIR/private"
+PID_FILE="$PRIVATE_DIR/manager.pid"
+LOG_FILE="$PRIVATE_DIR/manager.log"
 MANAGER="$QPKG_ROOT/bin/mihomo-qnap-manager"
 MIHOMO="$QPKG_ROOT/bin/mihomo"
 MANAGER_LISTEN="${MIHOMO_MANAGER_LISTEN_OVERRIDE:-0.0.0.0:9090}"
@@ -51,11 +52,21 @@ start_service() {
         echo "$QPKG_NAME is already running."
         return 0
     fi
-    mkdir -p "$DATA_DIR"
-    chmod 700 "$DATA_DIR"
+    mkdir -p "$DATA_DIR" "$PRIVATE_DIR"
+    chmod 755 "$DATA_DIR"
+    chmod 700 "$PRIVATE_DIR"
     if [ "$(id -u 2>/dev/null)" = "0" ]; then
         chown -R 0:0 "$QPKG_ROOT" 2>/dev/null || true
     fi
+    # v1.1.0 stored runtime state directly in var/. Preserve it on upgrade,
+    # while moving it behind a private directory.
+    for runtime_file in admin-auth.txt config.yaml controller-secret.txt kernel.log kernel.pid manager.log manager.pid source-mode.txt source-url.txt; do
+        if [ -e "$DATA_DIR/$runtime_file" ] && [ ! -e "$PRIVATE_DIR/$runtime_file" ]; then
+            mv "$DATA_DIR/$runtime_file" "$PRIVATE_DIR/$runtime_file" || return 1
+        fi
+    done
+    find "$PRIVATE_DIR" -type d -exec chmod 700 {} \; 2>/dev/null || true
+    find "$PRIVATE_DIR" -type f -exec chmod 600 {} \; 2>/dev/null || true
     [ -x "$MANAGER" ] && [ -x "$MIHOMO" ] || {
         echo "Required executable is missing."
         return 1
@@ -69,6 +80,7 @@ start_service() {
     # this non-interactively, so detach stdin and background the manager.
     "$MANAGER" \
         --data-dir "$DATA_DIR" \
+        --private-dir "$PRIVATE_DIR" \
         --mihomo "$MIHOMO" \
         --ui-dir "$DATA_DIR/ui" \
         --listen "$MANAGER_LISTEN" \

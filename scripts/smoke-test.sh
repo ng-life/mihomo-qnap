@@ -15,7 +15,7 @@ kernel_pid=""
 cleanup() {
   status=$?
   if [[ "$status" -ne 0 ]]; then
-    for log in "$test_root/var/manager.log" "$test_root/var/kernel.log" "$test_root/source.log"; do
+    for log in "$test_root/var/private/manager.log" "$test_root/var/private/kernel.log" "$test_root/source.log"; do
       if [[ -f "$log" ]]; then
         echo "Smoke-test log: $log" >&2
         sed -n '1,160p' "$log" >&2
@@ -37,6 +37,7 @@ cp "$project_dir/x86_64/bin/mihomo" "$test_root/bin/mihomo"
 cp "$project_dir/x86_64/bin/mihomo-qnap-manager" "$test_root/bin/mihomo-qnap-manager"
 cp "$project_dir/shared/mihomo-qnap.sh" "$test_root/mihomo-qnap.sh"
 cp -a "$project_dir/shared/var/ui"/. "$test_root/var/ui/"
+printf 'legacy startup log\n' >"$test_root/var/manager.log"
 
 QPKG_ROOT_OVERRIDE="$test_root" \
 MIHOMO_ENABLE_OVERRIDE=TRUE \
@@ -44,7 +45,10 @@ MIHOMO_MANAGER_LISTEN_OVERRIDE="127.0.0.1:$manager_port" \
 MIHOMO_CONTROLLER_LISTEN_OVERRIDE="127.0.0.1:$controller_port" \
 MIHOMO_HEALTH_URL_OVERRIDE="http://127.0.0.1:$manager_port/healthz" \
   "$test_root/mihomo-qnap.sh" start
-manager_pid="$(cat "$test_root/var/manager.pid")"
+private_dir="$test_root/var/private"
+manager_pid="$(cat "$private_dir/manager.pid")"
+[[ ! -e "$test_root/var/manager.log" ]]
+grep -Fq 'legacy startup log' "$private_dir/manager.log"
 
 curl -fsS "http://127.0.0.1:$manager_port/healthz" | grep -Fxq ok
 unauthorized_status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$manager_port/api/status")"
@@ -52,15 +56,15 @@ unauthorized_status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1
 unauthorized_page_status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$manager_port/")"
 [[ "$unauthorized_page_status" == "401" ]]
 
-admin_curl="$test_root/var/admin-curl.conf"
-printf 'user = "%s"\n' "$(cat "$test_root/var/admin-auth.txt")" >"$admin_curl"
+admin_curl="$test_root/admin-curl.conf"
+printf 'user = "%s"\n' "$(cat "$private_dir/admin-auth.txt")" >"$admin_curl"
 chmod 600 "$admin_curl"
 curl -fsS --config "$admin_curl" "http://127.0.0.1:$manager_port/" | grep -Fq '先提交配置，验证成功后才会启动代理内核'
 status_file="$test_root/status.json"
 curl -fsS --config "$admin_curl" "http://127.0.0.1:$manager_port/api/status" >"$status_file"
 grep -Fq '"configured":false' "$status_file"
 grep -Fq '"running":false' "$status_file"
-[[ ! -e "$test_root/var/kernel.pid" ]]
+[[ ! -e "$private_dir/kernel.pid" ]]
 
 csrf_status="$(curl -sS --config "$admin_curl" -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$manager_port/api/restart")"
 [[ "$csrf_status" == "403" ]]
@@ -85,23 +89,25 @@ curl -fsS --config "$admin_curl" \
 grep -Fq '"configured":true' "$status_file"
 grep -Fq '"running":true' "$status_file"
 grep -Fq '"source_type":"text"' "$status_file"
-kernel_pid="$(cat "$test_root/var/kernel.pid")"
-grep -Fq "external-controller: 127.0.0.1:$controller_port" "$test_root/var/config.yaml"
-grep -Fq "external-ui: $test_root/var/ui" "$test_root/var/config.yaml"
-if grep -Fq 'explicit-smoke-test-placeholder' "$test_root/var/config.yaml"; then
+kernel_pid="$(cat "$private_dir/kernel.pid")"
+grep -Fq "external-controller: 127.0.0.1:$controller_port" "$private_dir/config.yaml"
+grep -Fq "external-ui: $test_root/var/ui" "$private_dir/config.yaml"
+if grep -Fq 'explicit-smoke-test-placeholder' "$private_dir/config.yaml"; then
   echo "Submitted controller secret was not replaced" >&2
   exit 1
 fi
 
 for private_file in admin-auth.txt controller-secret.txt config.yaml source-mode.txt kernel.pid; do
-  [[ "$(stat -c '%a' "$test_root/var/$private_file")" == "600" ]]
+  [[ "$(stat -c '%a' "$private_dir/$private_file")" == "600" ]]
 done
-controller_curl="$test_root/var/controller-curl.conf"
-printf 'header = "Authorization: Bearer %s"\n' "$(cat "$test_root/var/controller-secret.txt")" >"$controller_curl"
+[[ "$(stat -c '%a' "$private_dir")" == "700" ]]
+[[ "$(stat -c '%a' "$test_root/var")" == "755" ]]
+controller_curl="$test_root/controller-curl.conf"
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$private_dir/controller-secret.txt")" >"$controller_curl"
 chmod 600 "$controller_curl"
 curl -fsS --config "$controller_curl" "http://127.0.0.1:$controller_port/version" | grep -q 'version'
 curl -fsS --config "$admin_curl" "http://127.0.0.1:$manager_port/api/status" >"$status_file"
-if grep -Ff "$test_root/var/controller-secret.txt" "$status_file" >/dev/null; then
+if grep -Ff "$private_dir/controller-secret.txt" "$status_file" >/dev/null; then
   echo "Status API exposed the controller secret" >&2
   exit 1
 fi
@@ -131,13 +137,13 @@ if grep -Fq "$source_url" "$status_file"; then
   echo "Status API exposed the stored source URL" >&2
   exit 1
 fi
-[[ "$(stat -c '%a' "$test_root/var/source-url.txt")" == "600" ]]
-grep -Fq "mixed-port: $mixed_url_port" "$test_root/var/config.yaml"
+[[ "$(stat -c '%a' "$private_dir/source-url.txt")" == "600" ]]
+grep -Fq "mixed-port: $mixed_url_port" "$private_dir/config.yaml"
 curl -fsS --config "$controller_curl" "http://127.0.0.1:$controller_port/version" | grep -q 'version'
 
 QPKG_ROOT_OVERRIDE="$test_root" "$test_root/mihomo-qnap.sh" stop
-[[ ! -e "$test_root/var/manager.pid" ]]
-[[ ! -e "$test_root/var/kernel.pid" ]]
+[[ ! -e "$private_dir/manager.pid" ]]
+[[ ! -e "$private_dir/kernel.pid" ]]
 ! kill -0 "$manager_pid" 2>/dev/null
 ! kill -0 "$kernel_pid" 2>/dev/null
 echo "Unconfigured, authenticated text/URL configuration, child readiness, and lifecycle smoke test passed."

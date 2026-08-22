@@ -41,6 +41,7 @@ struct AppState {
 
 struct Inner {
     data_dir: PathBuf,
+    private_dir: PathBuf,
     config_path: PathBuf,
     mode_path: PathBuf,
     source_url_path: PathBuf,
@@ -84,6 +85,8 @@ type ApiError = (StatusCode, Json<ApiMessage>);
 async fn main() {
     let args: Vec<String> = env::args().collect();
     let data_dir = PathBuf::from(arg_value(&args, "--data-dir").unwrap_or_else(|| "./var".into()));
+    let private_dir =
+        PathBuf::from(arg_value(&args, "--private-dir").unwrap_or_else(|| "./var/private".into()));
     let mihomo_path =
         PathBuf::from(arg_value(&args, "--mihomo").unwrap_or_else(|| "./mihomo".into()));
     let ui_dir = PathBuf::from(arg_value(&args, "--ui-dir").unwrap_or_else(|| "./var/ui".into()));
@@ -107,15 +110,16 @@ async fn main() {
         });
     let state = AppState {
         inner: Arc::new(Inner {
-            config_path: data_dir.join("config.yaml"),
-            mode_path: data_dir.join("source-mode.txt"),
-            source_url_path: data_dir.join("source-url.txt"),
-            admin_auth_path: data_dir.join("admin-auth.txt"),
-            controller_secret_path: data_dir.join("controller-secret.txt"),
-            manager_pid_path: data_dir.join("manager.pid"),
-            kernel_pid_path: data_dir.join("kernel.pid"),
-            kernel_log_path: data_dir.join("kernel.log"),
+            config_path: private_dir.join("config.yaml"),
+            mode_path: private_dir.join("source-mode.txt"),
+            source_url_path: private_dir.join("source-url.txt"),
+            admin_auth_path: private_dir.join("admin-auth.txt"),
+            controller_secret_path: private_dir.join("controller-secret.txt"),
+            manager_pid_path: private_dir.join("manager.pid"),
+            kernel_pid_path: private_dir.join("kernel.pid"),
+            kernel_log_path: private_dir.join("kernel.log"),
             data_dir,
+            private_dir,
             mihomo_path,
             ui_dir,
             controller_bind,
@@ -181,10 +185,19 @@ async fn initialize(state: &AppState) -> Result<(), String> {
         .map_err(|error| format!("cannot create data directory: {error}"))?;
     fs::set_permissions(
         &state.inner.data_dir,
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .await
+    .map_err(|error| format!("cannot set data directory permissions: {error}"))?;
+    fs::create_dir_all(&state.inner.private_dir)
+        .await
+        .map_err(|error| format!("cannot create private directory: {error}"))?;
+    fs::set_permissions(
+        &state.inner.private_dir,
         std::fs::Permissions::from_mode(0o700),
     )
     .await
-    .map_err(|error| format!("cannot protect data directory: {error}"))?;
+    .map_err(|error| format!("cannot protect private directory: {error}"))?;
     if !state.inner.mihomo_path.is_file() {
         return Err("mihomo executable is missing".into());
     }

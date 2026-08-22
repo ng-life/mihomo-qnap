@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y curl file musl-tools python3-pil unzip
+          sudo apt-get install -y curl fakeroot file musl-tools python3-pil unzip
           curl -fsSL \
             -o /tmp/qdk.deb \
             "https://github.com/qnap-dev/QDK/releases/download/v${QDK_VERSION}/qdk_${QDK_VERSION}_amd64.deb"
@@ -93,7 +93,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             test "${GITHUB_REF_NAME}" = "v${package_version}"
           fi
-          qbuild --build-arch x86_64 --strict
+          fakeroot qbuild --build-arch x86_64 --strict
           package="mihomo-qnap_${package_version}_x86_64.qpkg"
           (
             cd build
