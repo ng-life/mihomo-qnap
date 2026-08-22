@@ -6,30 +6,45 @@ An installable QPKG for x86_64 QNAP NAS devices. It packages the official
 [Mihomo](https://github.com/MetaCubeX/mihomo) proxy kernel and
 [Zashboard](https://github.com/Zephyruso/zashboard).
 
-## Defaults
+## Configuration flow
 
-- Mixed HTTP/SOCKS proxy: `0.0.0.0:7890`
-- Controller and dashboard: `http://NAS-IP:9090/ui/`
-- Configuration: `<Install_Path>/var/config.yaml` (mode `0600`)
-- Runtime state, PID, and log: `<Install_Path>/var/`
+Starting the QPKG launches only the authenticated configuration manager on
+`http://NAS-IP:9090/`. Mihomo does not start until an administrator either:
 
-The first start generates a random 48-character controller secret. Read it over
-an authenticated SSH session:
+- pastes a complete Mihomo/Clash YAML configuration; or
+- supplies an HTTP/HTTPS subscription URL that returns Clash YAML.
+
+The manager downloads (when applicable), parses, normalizes, and runs
+`mihomo -t` against a private candidate file before replacing the active
+configuration. A failed update keeps or restores the previous working config.
+On upgrade from 1.0.x, an old unmarked auto-generated config is not started;
+submit the desired text or URL explicitly in the manager.
+
+The first manager start generates separate random management and controller
+credentials. Read them over an authenticated SSH session:
 
 ```sh
 QPKG_ROOT="$(/sbin/getcfg mihomo-qnap Install_Path -f /etc/config/qpkg.conf)"
-sed -n 's/^secret: "\(.*\)"/\1/p' "$QPKG_ROOT/var/config.yaml"
+sudo cat "$QPKG_ROOT/var/admin-auth.txt"
+sudo cat "$QPKG_ROOT/var/controller-secret.txt"
 ```
 
-Enter `http://NAS-IP:9090` and that secret in Zashboard if it is not detected
-automatically. Edit `config.yaml` to add subscriptions, proxies, and rules, then
-restart the application from App Center. Keep the controller port behind a
-trusted LAN/firewall even though it is authenticated.
+Use `admin-auth.txt` for the manager's browser HTTP Basic prompt. After a valid
+configuration starts, Zashboard is available at `http://NAS-IP:9091/ui/`; enter
+`http://NAS-IP:9091` and `controller-secret.txt` when prompted. The manager
+overrides the submitted controller address, UI path, and controller secret to
+keep those QPKG endpoints consistent and authenticated.
+
+Configuration, source metadata, credentials, logs, and PIDs are stored under
+`<Install_Path>/var/` with private permissions. A stored subscription URL is
+never returned by the status API because it may contain a token. Keep ports
+9090 and 9091 behind a trusted LAN/firewall.
 
 ## Build
 
-Requires QDK 2.5.3+, `curl`, `unzip`, Python 3 with Pillow, and standard archive
-tools on an x86_64 Linux build host.
+Requires QDK 2.5.3+, Rust with the `x86_64-unknown-linux-musl` target,
+`musl-tools`, `curl`, `unzip`, Python 3 with Pillow, and standard archive tools
+on an x86_64 Linux build host.
 
 ```sh
 ./scripts/build.sh

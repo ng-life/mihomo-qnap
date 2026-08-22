@@ -27,15 +27,19 @@ tar -xf "$work_dir/data.tar" -C "$work_dir/data"
 
 for required in \
   .qpkg_icon.gif .qpkg_icon_80.gif .qpkg_icon_gray.gif \
-  bin/mihomo mihomo-qnap.sh var/ui/index.html \
+  bin/mihomo bin/mihomo-qnap-manager mihomo-qnap.sh index.html var/ui/index.html \
   licenses/MiHoMo-LICENSE licenses/ZASHBOARD-LICENSE; do
   [[ -e "$work_dir/data/$required" ]] || { echo "Missing $required" >&2; exit 1; }
 done
 
 sh -n "$work_dir/data/mihomo-qnap.sh"
 file "$work_dir/data/bin/mihomo"
-if ldd "$work_dir/data/bin/mihomo" 2>&1 | grep -vq 'not a dynamic executable'; then
-  echo "Packaged mihomo is dynamically linked" >&2
-  exit 1
-fi
+file "$work_dir/data/bin/mihomo-qnap-manager"
+for executable in "$work_dir/data/bin/mihomo" "$work_dir/data/bin/mihomo-qnap-manager"; do
+  ldd_output="$(ldd "$executable" 2>&1 || true)"
+  if ! grep -Eq 'not a dynamic executable|statically linked' <<<"$ldd_output"; then
+    echo "Packaged executable is dynamically linked: $executable" >&2
+    exit 1
+  fi
+done
 echo "Project-specific QPKG verification completed successfully."

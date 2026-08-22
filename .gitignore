@@ -1,7 +1,9 @@
 /build/
+/target/
 /shared/var/ui/
 /shared/licenses/MiHoMo-LICENSE
 /shared/licenses/ZASHBOARD-LICENSE
 /x86_64/bin/mihomo
+/x86_64/bin/mihomo-qnap-manager
 *.qpkg
 *.qpkg.md5

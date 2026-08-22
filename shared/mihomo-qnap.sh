@@ -8,59 +8,32 @@ else
     QPKG_ROOT="$(/sbin/getcfg "$QPKG_NAME" Install_Path -f "$CONF")"
 fi
 DATA_DIR="$QPKG_ROOT/var"
-PID_FILE="$DATA_DIR/mihomo.pid"
-LOG_FILE="$DATA_DIR/mihomo.log"
-CONFIG_FILE="${MIHOMO_CONFIG_OVERRIDE:-$DATA_DIR/config.yaml}"
+PID_FILE="$DATA_DIR/manager.pid"
+LOG_FILE="$DATA_DIR/manager.log"
+MANAGER="$QPKG_ROOT/bin/mihomo-qnap-manager"
 MIHOMO="$QPKG_ROOT/bin/mihomo"
-HEALTH_URL="${MIHOMO_HEALTH_URL_OVERRIDE:-http://127.0.0.1:9090/ui/}"
-MIXED_PORT="${MIHOMO_MIXED_PORT_OVERRIDE:-7890}"
-CONTROLLER_BIND="${MIHOMO_CONTROLLER_BIND_OVERRIDE:-0.0.0.0:9090}"
+MANAGER_LISTEN="${MIHOMO_MANAGER_LISTEN_OVERRIDE:-0.0.0.0:9090}"
+CONTROLLER_LISTEN="${MIHOMO_CONTROLLER_LISTEN_OVERRIDE:-0.0.0.0:9091}"
+HEALTH_URL="${MIHOMO_HEALTH_URL_OVERRIDE:-http://127.0.0.1:9090/healthz}"
 export QNAP_QPKG="$QPKG_NAME"
 
-read_pid() {
+read_manager_pid() {
     [ -f "$PID_FILE" ] || return 1
-    MIHOMO_PID="$(cat "$PID_FILE" 2>/dev/null)"
-    case "$MIHOMO_PID" in
+    MANAGER_PID="$(cat "$PID_FILE" 2>/dev/null)"
+    case "$MANAGER_PID" in
       ''|*[!0-9]*) return 1 ;;
     esac
 }
 
-identity_matches() {
-    read_pid || return 1
-    [ -e "/proc/$MIHOMO_PID/exe" ] || return 1
-    RUNNING_EXE="$(readlink "/proc/$MIHOMO_PID/exe" 2>/dev/null)" || return 1
-    [ "$RUNNING_EXE" = "$MIHOMO" ]
+manager_identity_matches() {
+    read_manager_pid || return 1
+    [ -e "/proc/$MANAGER_PID/exe" ] || return 1
+    RUNNING_EXE="$(readlink "/proc/$MANAGER_PID/exe" 2>/dev/null)" || return 1
+    [ "$RUNNING_EXE" = "$MANAGER" ]
 }
 
 is_running() {
-    identity_matches && kill -0 "$MIHOMO_PID" 2>/dev/null
-}
-
-create_default_config() {
-    [ -f "$CONFIG_FILE" ] && return 0
-    SECRET="$(od -An -N24 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
-    [ "${#SECRET}" -eq 48 ] || {
-        echo "Unable to generate the controller secret."
-        return 1
-    }
-    umask 077
-    cat >"$CONFIG_FILE.tmp" <<EOF
-mixed-port: $MIXED_PORT
-allow-lan: true
-bind-address: "*"
-mode: rule
-log-level: info
-ipv6: false
-external-controller: $CONTROLLER_BIND
-external-ui: '$DATA_DIR/ui'
-secret: "$SECRET"
-proxies: []
-proxy-groups: []
-rules:
-  - MATCH,DIRECT
-EOF
-    chmod 600 "$CONFIG_FILE.tmp"
-    mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+    manager_identity_matches && kill -0 "$MANAGER_PID" 2>/dev/null
 }
 
 health_ready() {
@@ -80,40 +53,47 @@ start_service() {
     fi
     mkdir -p "$DATA_DIR"
     chmod 700 "$DATA_DIR"
-    [ -x "$MIHOMO" ] || {
-        echo "Mihomo executable is missing."
+    if [ "$(id -u 2>/dev/null)" = "0" ]; then
+        chown -R 0:0 "$QPKG_ROOT" 2>/dev/null || true
+    fi
+    [ -x "$MANAGER" ] && [ -x "$MIHOMO" ] || {
+        echo "Required executable is missing."
         return 1
     }
     [ -f "$DATA_DIR/ui/index.html" ] || {
         echo "Zashboard files are missing."
         return 1
     }
-    create_default_config || return 1
-    "$MIHOMO" -t -d "$DATA_DIR" -f "$CONFIG_FILE" >>"$LOG_FILE" 2>&1 || {
-        echo "Mihomo configuration is invalid; see $LOG_FILE."
-        return 1
-    }
-    nohup "$MIHOMO" -d "$DATA_DIR" -f "$CONFIG_FILE" >>"$LOG_FILE" 2>&1 &
-    MIHOMO_PID=$!
-    echo "$MIHOMO_PID" >"$PID_FILE"
-    chmod 600 "$PID_FILE"
+    umask 077
+    # QTS does not guarantee a standalone nohup command. App Center invokes
+    # this non-interactively, so detach stdin and background the manager.
+    "$MANAGER" \
+        --data-dir "$DATA_DIR" \
+        --mihomo "$MIHOMO" \
+        --ui-dir "$DATA_DIR/ui" \
+        --listen "$MANAGER_LISTEN" \
+        --controller-listen "$CONTROLLER_LISTEN" \
+        </dev/null >>"$LOG_FILE" 2>&1 &
+    MANAGER_PID=$!
+    echo "$MANAGER_PID" >"$PID_FILE"
+    chmod 600 "$PID_FILE" "$LOG_FILE" 2>/dev/null || true
     COUNT=0
     while [ "$COUNT" -lt 15 ]; do
-        if ! kill -0 "$MIHOMO_PID" 2>/dev/null; then
+        if ! kill -0 "$MANAGER_PID" 2>/dev/null; then
             break
         fi
-        if identity_matches && health_ready; then
-            echo "$QPKG_NAME started with PID $MIHOMO_PID."
+        if manager_identity_matches && health_ready; then
+            echo "$QPKG_NAME manager started with PID $MANAGER_PID."
             return 0
         fi
         sleep 1
         COUNT=$((COUNT + 1))
     done
-    if identity_matches; then
-        kill "$MIHOMO_PID" 2>/dev/null || true
+    if manager_identity_matches; then
+        kill "$MANAGER_PID" 2>/dev/null || true
     fi
     rm -f "$PID_FILE"
-    echo "$QPKG_NAME failed readiness check; see $LOG_FILE."
+    echo "$QPKG_NAME manager failed readiness check; see $LOG_FILE."
     return 1
 }
 
@@ -123,14 +103,14 @@ stop_service() {
         echo "$QPKG_NAME is not running."
         return 0
     fi
-    kill "$MIHOMO_PID" 2>/dev/null || true
+    kill "$MANAGER_PID" 2>/dev/null || true
     COUNT=0
-    while kill -0 "$MIHOMO_PID" 2>/dev/null && [ "$COUNT" -lt 15 ]; do
+    while kill -0 "$MANAGER_PID" 2>/dev/null && [ "$COUNT" -lt 15 ]; do
         sleep 1
         COUNT=$((COUNT + 1))
     done
-    if identity_matches && kill -0 "$MIHOMO_PID" 2>/dev/null; then
-        kill -9 "$MIHOMO_PID" 2>/dev/null || true
+    if manager_identity_matches && kill -0 "$MANAGER_PID" 2>/dev/null; then
+        kill -9 "$MANAGER_PID" 2>/dev/null || true
     fi
     rm -f "$PID_FILE"
     echo "$QPKG_NAME stopped."

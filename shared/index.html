@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Mihomo QNAP 配置</title>
+  <style>
+    :root { font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif; color: #162235; background: #f3f6fa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; }
+    header { background: linear-gradient(135deg, #092c4b, #174f7d); color: white; padding: 28px max(20px, calc((100vw - 1040px) / 2)); }
+    header h1 { margin: 0 0 7px; font-size: 25px; }
+    header p { margin: 0; color: #cce0f1; }
+    main { max-width: 1040px; margin: 22px auto; padding: 0 18px 36px; display: grid; gap: 16px; }
+    .card { background: white; border: 1px solid #dbe2eb; border-radius: 10px; padding: 22px; box-shadow: 0 5px 20px rgba(16,37,63,.05); }
+    .status { display: grid; grid-template-columns: 1.1fr 1fr 1fr; gap: 16px; }
+    .metric { min-width: 0; }
+    .metric label { color: #718095; font-size: 12px; display: block; margin-bottom: 7px; }
+    .metric strong, .metric a { color: #18263a; font-size: 15px; text-decoration: none; overflow-wrap: anywhere; }
+    .metric a { color: #2468cb; }
+    .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #cf4141; margin-right: 8px; }
+    .dot.on { background: #2b9c51; }
+    h2 { margin: 0 0 8px; font-size: 18px; }
+    .help { color: #6d7888; font-size: 13px; line-height: 1.6; margin: 0 0 17px; }
+    .tabs { display: flex; gap: 7px; margin-bottom: 14px; }
+    .tab { border: 1px solid #cbd5e1; background: #f8fafc; padding: 9px 16px; border-radius: 7px; cursor: pointer; font-weight: 600; }
+    .tab.active { color: white; border-color: #2869cf; background: #2869cf; }
+    textarea, input { width: 100%; border: 1px solid #cbd5e1; border-radius: 7px; padding: 11px 12px; font: inherit; outline: none; }
+    textarea { min-height: 300px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; }
+    textarea:focus, input:focus { border-color: #2869cf; box-shadow: 0 0 0 3px rgba(40,105,207,.12); }
+    .url-pane { display: none; }
+    .actions { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+    button.action { border: 1px solid #cbd5e1; background: white; border-radius: 7px; padding: 10px 17px; font-weight: 650; cursor: pointer; }
+    button.primary { color: white; background: #2869cf; border-color: #2869cf; }
+    button:disabled { opacity: .55; cursor: wait; }
+    #message { font-size: 13px; color: #258447; }
+    #message.error { color: #c83f3f; }
+    .warning { background: #fff8e8; border: 1px solid #f0d79c; border-radius: 7px; color: #6c5220; padding: 11px 13px; font-size: 13px; line-height: 1.55; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    @media (max-width: 720px) { .status { grid-template-columns: 1fr; } header { padding-inline: 20px; } .card { padding: 17px; } }
+  </style>
+</head>
+<body>
+  <header><h1>Mihomo for QNAP</h1><p>先提交配置，验证成功后才会启动代理内核。</p></header>
+  <main>
+    <section class="card status">
+      <div class="metric"><label>内核状态</label><strong><span id="dot" class="dot"></span><span id="state">正在连接</span></strong></div>
+      <div class="metric"><label>配置来源</label><strong id="source">未配置</strong></div>
+      <div class="metric"><label>Zashboard</label><a id="dashboard" href="#" target="_blank" rel="noopener">配置成功后可用</a></div>
+    </section>
+
+    <section class="card">
+      <h2>导入 Mihomo 配置</h2>
+      <p class="help">可以粘贴完整的 Mihomo/Clash YAML，或填写能返回 Clash YAML 的订阅 URL。保存前会执行配置检查；无有效配置时只运行本管理页，不启动 Mihomo。</p>
+      <div class="tabs" role="tablist">
+        <button id="text-tab" class="tab active" type="button">配置文本</button>
+        <button id="url-tab" class="tab" type="button">订阅 URL</button>
+      </div>
+      <div id="text-pane">
+        <textarea id="config-text" spellcheck="false" placeholder="mixed-port: 7893&#10;allow-lan: true&#10;mode: rule&#10;proxies: []&#10;proxy-groups: []&#10;rules:&#10;  - MATCH,DIRECT"></textarea>
+      </div>
+      <div id="url-pane" class="url-pane">
+        <input id="config-url" type="url" autocomplete="off" placeholder="https://example.com/subscription?token=...">
+        <p class="help">URL 可能包含访问令牌，仅以 0600 权限保存在应用私有目录；状态 API 不会回显 URL。</p>
+      </div>
+      <div class="actions">
+        <button id="save" class="action primary" type="button">验证、保存并启动</button>
+        <button id="restart" class="action" type="button">刷新并重启</button>
+        <span id="message" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>安全信息</h2>
+      <p class="help">管理页使用首次启动随机生成的 HTTP Basic 凭据。Zashboard 使用独立控制器密钥，两者都不会由 API 返回。</p>
+      <div class="warning">通过 SSH 读取凭据：<br><code>sudo cat &lt;Install_Path&gt;/var/admin-auth.txt</code><br><code>sudo cat &lt;Install_Path&gt;/var/controller-secret.txt</code></div>
+      <p id="error" class="help" style="margin-top:14px"></p>
+    </section>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id);
+    let mode = "text";
+    function selectMode(next) {
+      mode = next;
+      $("text-tab").classList.toggle("active", mode === "text");
+      $("url-tab").classList.toggle("active", mode === "url");
+      $("text-pane").style.display = mode === "text" ? "block" : "none";
+      $("url-pane").style.display = mode === "url" ? "block" : "none";
+    }
+    function notify(message, error = false) { $("message").textContent = message; $("message").classList.toggle("error", error); }
+    async function request(path, options = {}) {
+      const response = await fetch(path, {cache:"no-store", ...options});
+      const body = await response.json().catch(() => ({message:`HTTP ${response.status}`}));
+      if (!response.ok) throw new Error(body.message || `HTTP ${response.status}`);
+      return body;
+    }
+    function render(data) {
+      $("dot").classList.toggle("on", data.running);
+      $("state").textContent = data.running ? "运行中" : data.configured ? "配置已保存，内核未运行" : "等待用户配置";
+      $("source").textContent = data.source_type === "url" ? "订阅 URL（内容不回显）" : data.source_type === "text" ? "配置文本" : "未配置";
+      const link = $("dashboard");
+      if (data.running) { link.textContent = "打开 Zashboard"; link.href = data.dashboard_url.replace("NAS-IP", location.hostname); }
+      else { link.textContent = "配置成功后可用"; link.removeAttribute("href"); }
+      $("error").textContent = data.last_error ? `最近错误：${data.last_error}` : "";
+    }
+    async function refresh() { try { render(await request("./api/status")); } catch (error) { notify(error.message, true); } }
+    $("text-tab").addEventListener("click", () => selectMode("text"));
+    $("url-tab").addEventListener("click", () => selectMode("url"));
+    $("save").addEventListener("click", async () => {
+      const value = mode === "text" ? $("config-text").value : $("config-url").value;
+      if (!value.trim()) { notify(mode === "text" ? "请粘贴配置文本" : "请输入订阅 URL", true); return; }
+      $("save").disabled = true; notify("正在验证并启动…");
+      try {
+        const data = await request(`./api/config/${mode}`, {method:"PUT", headers:{"Content-Type":"text/plain; charset=utf-8", "X-Mihomo-QNAP":"1"}, body:value});
+        render(data); $("config-url").value = ""; notify("配置已保存，Mihomo 已启动");
+      } catch (error) { notify(error.message, true); }
+      finally { $("save").disabled = false; }
+    });
+    $("restart").addEventListener("click", async () => {
+      $("restart").disabled = true; notify("正在刷新并重启…");
+      try { render(await request("./api/restart", {method:"POST", headers:{"X-Mihomo-QNAP":"1"}})); notify("已重启"); }
+      catch (error) { notify(error.message, true); }
+      finally { $("restart").disabled = false; }
+    });
+    refresh(); setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

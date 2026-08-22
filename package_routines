@@ -136,5 +136,9 @@
 #pkg_install(){
 #}
 #
-#pkg_post_install(){
-#}
+pkg_post_install(){
+    if [ -n "$SYS_QPKG_DIR" ] && [ -d "$SYS_QPKG_DIR" ]; then
+        /bin/chown -R 0:0 "$SYS_QPKG_DIR" || err_log "Cannot normalize QPKG ownership"
+        /bin/chmod 700 "$SYS_QPKG_DIR/var" || err_log "Cannot protect QPKG runtime directory"
+    fi
+}
