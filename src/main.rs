@@ -1,6 +1,7 @@
 mod control;
 mod profiles;
 mod proxy;
+mod qts_auth;
 
 use axum::{
     Json, Router, ServiceExt,
@@ -8,10 +9,9 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{any, get, post, put},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -43,10 +43,13 @@ use crate::profiles::{
     parse_filename_from_disposition, parse_subscription_userinfo, read_profile_content, save_index,
     write_profile_content,
 };
+use crate::qts_auth::{QtsAuthChecker, QtsAuthOutcome};
 
 pub const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 pub const MANAGER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOG_RING_CAPACITY: usize = 400;
+const DEFAULT_QTS_AUTH_URLS: &str =
+    "http://127.0.0.1:58080/cgi-bin/authLogin.cgi,http://127.0.0.1:8080/cgi-bin/authLogin.cgi";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -61,7 +64,6 @@ pub struct Inner {
     pub config_backup_path: PathBuf,
     pub mode_path: PathBuf,
     pub source_url_path: PathBuf,
-    pub admin_auth_path: PathBuf,
     pub controller_secret_path: PathBuf,
     pub panel_token_path: PathBuf,
     pub manager_pid_path: PathBuf,
@@ -70,6 +72,7 @@ pub struct Inner {
     pub mihomo_path: PathBuf,
     pub ui_dir: PathBuf,
     pub controller_bind: SocketAddr,
+    pub qts_auth: QtsAuthChecker,
     pub child: Mutex<Option<Child>>,
     pub apply_lock: Mutex<()>,
     pub last_error: RwLock<Option<String>>,
@@ -176,6 +179,16 @@ async fn main() {
     let listen = arg_value(&args, "--listen").unwrap_or_else(|| "127.0.0.1:9090".into());
     let controller_bind_text =
         arg_value(&args, "--controller-listen").unwrap_or_else(|| "127.0.0.1:9091".into());
+    let qts_auth_urls: Vec<String> = arg_value(&args, "--qts-auth-url")
+        .unwrap_or_else(|| DEFAULT_QTS_AUTH_URLS.into())
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if qts_auth_urls.is_empty() {
+        eprintln!("--qts-auth-url must specify at least one URL");
+        std::process::exit(2);
+    }
     let address: SocketAddr = parse_address(&listen, "--listen");
     let controller_bind: SocketAddr = parse_address(&controller_bind_text, "--controller-listen");
     if address.port() == controller_bind.port() {
@@ -183,6 +196,10 @@ async fn main() {
         std::process::exit(2);
     }
 
+    let qts_auth = QtsAuthChecker::new(qts_auth_urls).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -194,6 +211,7 @@ async fn main() {
     let proxy_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .unwrap_or_else(|error| {
             eprintln!("cannot create proxy HTTP client: {error}");
@@ -207,7 +225,6 @@ async fn main() {
             config_backup_path: private_dir.join("config.yaml.bak"),
             mode_path: private_dir.join("source-mode.txt"),
             source_url_path: private_dir.join("source-url.txt"),
-            admin_auth_path: private_dir.join("admin-auth.txt"),
             controller_secret_path: private_dir.join("controller-secret.txt"),
             panel_token_path: private_dir.join("panel-token.txt"),
             manager_pid_path: private_dir.join("manager.pid"),
@@ -218,6 +235,7 @@ async fn main() {
             mihomo_path,
             ui_dir,
             controller_bind,
+            qts_auth,
             child: Mutex::new(None),
             apply_lock: Mutex::new(()),
             last_error: RwLock::new(None),
@@ -244,7 +262,7 @@ async fn main() {
         .route("/clash/{*tail}", any(proxy::proxy_clash_path))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            require_panel_or_admin,
+            require_qts_panel_session,
         ));
 
     let admin_routes = Router::new()
@@ -255,7 +273,10 @@ async fn main() {
         .route("/api/config/url", put(update_url))
         .route("/api/restart", post(restart))
         .fallback(proxy::serve_ui_fallback)
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_qts_admin,
+        ));
 
     let app = Router::new()
         .route("/healthz", get(health))
@@ -347,7 +368,6 @@ async fn initialize(state: &AppState) -> Result<(), String> {
     if !state.inner.ui_dir.join("index.html").is_file() {
         return Err("MetaCubeXD UI files are missing".into());
     }
-    ensure_admin_auth(&state.inner.admin_auth_path).await?;
     ensure_secret(&state.inner.controller_secret_path, "controller secret").await?;
     ensure_secret(&state.inner.panel_token_path, "panel token").await?;
     migrate_legacy_state_if_needed(
@@ -374,25 +394,6 @@ async fn detect_mihomo_version(mihomo_path: &Path) -> Option<String> {
         .next()
         .map(|line| line.trim().to_string())
         .filter(|line| !line.is_empty())
-}
-
-async fn ensure_admin_auth(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        let value = fs::read_to_string(path)
-            .await
-            .map_err(|error| format!("cannot read admin auth: {error}"))?;
-        let Some((username, password)) = value.trim_end().split_once(':') else {
-            return Err("invalid admin auth file".into());
-        };
-        if username.is_empty() || password.len() < 32 {
-            return Err("invalid admin auth credentials".into());
-        }
-        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|error| format!("cannot protect admin auth: {error}"))?;
-        return Ok(());
-    }
-    write_private(path, format!("admin:{}\n", random_hex(24)?).as_bytes()).await
 }
 
 async fn ensure_secret(path: &Path, label: &str) -> Result<(), String> {
@@ -446,44 +447,103 @@ pub async fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("cannot replace {}: {error}", path.display()))
 }
 
-async fn require_admin(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let authorized = match request.headers().get(header::AUTHORIZATION) {
-        Some(value) => verify_basic_auth(&state.inner.admin_auth_path, value).await,
-        None => false,
+fn wants_html(request: &Request) -> bool {
+    let path = request.uri().path();
+    if path.starts_with("/api/") || path == "/config.js" || path.starts_with("/clash") {
+        return false;
+    }
+    request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+fn qts_auth_rejected_response(status: StatusCode, as_html: bool) -> Response {
+    let (title, detail) = if status == StatusCode::FORBIDDEN {
+        (
+            "需要 QNAP QTS 管理员权限",
+            "当前登录的 QTS 账号不是管理员，请使用管理员账号登录 QTS 后台后重试。",
+        )
+    } else {
+        (
+            "请先登录 QNAP QTS 管理员后台",
+            "检测到尚未登录 QTS 或登录会话已过期。请先在 QTS 后台登录管理员账号，然后刷新本页面或从 App Center 重新打开 Mihomo。",
+        )
     };
-    if authorized {
-        return next.run(request).await;
+    if as_html {
+        let html = format!(
+            r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;background:#0f172a;color:#e2e8f0}}main{{max-width:440px;margin:20px;padding:28px;border-radius:14px;background:#1e293b;border:1px solid #334155;box-shadow:0 16px 40px rgba(0,0,0,.35)}}h1{{margin:0 0 12px;font-size:20px}}p{{margin:0 0 20px;line-height:1.6;color:#cbd5e1;font-size:14px}}a{{display:inline-block;padding:10px 18px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:14px}}</style></head><body><main><h1>{title}</h1><p>{detail}</p><a href="/" target="_top">前往 QTS 登录</a></main></body></html>"#
+        );
+        return (
+            status,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'self'"),
+            ],
+            Html(html),
+        )
+            .into_response();
     }
     (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Basic realm=\"Mihomo QNAP\"")],
-        "Authentication required",
+        status,
+        Json(ApiMessage {
+            ok: false,
+            message: title.into(),
+        }),
     )
         .into_response()
 }
 
-async fn require_panel_or_admin(
+async fn require_qts_admin(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
+    match state.inner.qts_auth.verify_headers(request.headers()).await {
+        QtsAuthOutcome::Admin(_) => next.run(request).await,
+        QtsAuthOutcome::NotAdmin => {
+            qts_auth_rejected_response(StatusCode::FORBIDDEN, wants_html(&request))
+        }
+        QtsAuthOutcome::Unauthenticated => {
+            qts_auth_rejected_response(StatusCode::UNAUTHORIZED, wants_html(&request))
+        }
+    }
+}
+
+async fn require_qts_panel_session(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match state.inner.qts_auth.verify_headers(request.headers()).await {
+        QtsAuthOutcome::Admin(_) => {}
+        QtsAuthOutcome::NotAdmin => {
+            return qts_auth_rejected_response(StatusCode::FORBIDDEN, false);
+        }
+        QtsAuthOutcome::Unauthenticated => {
+            return qts_auth_rejected_response(StatusCode::UNAUTHORIZED, false);
+        }
+    }
+
     let path = request.uri().path();
     let method = request.method().clone();
     let is_mutation = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let is_ws_upgrade = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
 
-    // 1. Check Bearer panel token (used by MetaCubeXD UI for /api/control/* and /clash/*)
+    // 1. Accept Bearer panel token (MetaCubeXD HTTP requests to /api/control/* and /clash/*)
     if let Some(auth) = request.headers().get(header::AUTHORIZATION)
         && verify_bearer_token(&state.inner.panel_token_path, auth).await
     {
         return next.run(request).await;
     }
 
-    // 2. Check ?token= query param (used by SSE /api/control/kernel/logs and WebSockets /clash/*)
-    let is_ws_upgrade = request
-        .headers()
-        .get(header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    // 2. Accept ?token= panel token (SSE /api/control/kernel/logs and WebSocket /clash/*)
     let allow_query_token = !is_mutation && (path.ends_with("/kernel/logs") || is_ws_upgrade);
     if allow_query_token
         && let Some(token) = query_param(request.uri().query(), "token")
@@ -492,31 +552,32 @@ async fn require_panel_or_admin(
         return next.run(request).await;
     }
 
-    // 3. Fallback to HTTP Basic Auth (requires X-Mihomo-QNAP: 1 on mutations to block CSRF)
-    if let Some(auth) = request.headers().get(header::AUTHORIZATION)
-        && verify_basic_auth(&state.inner.admin_auth_path, auth).await
-    {
-        if is_mutation && require_mutation_header(request.headers()).is_err() {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(ApiMessage {
-                    ok: false,
-                    message: "缺少管理请求标记".into(),
-                }),
-            )
-                .into_response();
-        }
-        return next.run(request).await;
+    // 3. WebSocket upgrades always require the same-origin panel token to prevent CSWSH.
+    if is_ws_upgrade {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiMessage {
+                ok: false,
+                message: "缺少面板访问令牌".into(),
+            }),
+        )
+            .into_response();
     }
 
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(ApiMessage {
-            ok: false,
-            message: "需要管理员认证".into(),
-        }),
-    )
-        .into_response()
+    // 4. For direct QTS-authenticated HTTP calls without Bearer token, allow safe GET/HEAD
+    //    and require X-Mihomo-QNAP: 1 on mutations to block CSRF.
+    if is_mutation && require_mutation_header(request.headers()).is_err() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiMessage {
+                ok: false,
+                message: "缺少管理请求标记".into(),
+            }),
+        )
+            .into_response();
+    }
+
+    next.run(request).await
 }
 
 fn query_param(query: Option<&str>, key: &str) -> Option<String> {
@@ -529,25 +590,6 @@ fn query_param(query: Option<&str>, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-async fn verify_basic_auth(path: &Path, value: &HeaderValue) -> bool {
-    let Ok(header_value) = value.to_str() else {
-        return false;
-    };
-    let Some(encoded) = header_value.strip_prefix("Basic ") else {
-        return false;
-    };
-    let Ok(decoded) = STANDARD.decode(encoded) else {
-        return false;
-    };
-    let Ok(received) = std::str::from_utf8(&decoded) else {
-        return false;
-    };
-    let Ok(expected) = fs::read_to_string(path).await else {
-        return false;
-    };
-    constant_time_eq(received.as_bytes(), expected.trim_end().as_bytes())
 }
 
 async fn verify_bearer_token(path: &Path, value: &HeaderValue) -> bool {
@@ -1544,5 +1586,44 @@ mod tests {
         assert!(validate_profile_id("p-0123abcd").is_ok());
         assert!(validate_profile_id("../etc/passwd").is_err());
         assert!(validate_profile_id("").is_err());
+    }
+
+    #[test]
+    fn qts_cookie_and_sid_validation() {
+        use crate::qts_auth::{extract_nas_sid, is_valid_sid};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("foo=1; NAS_SID=abc123XYZ; lang=zh"),
+        );
+        assert_eq!(extract_nas_sid(&headers).as_deref(), Some("abc123XYZ"));
+        assert!(is_valid_sid("abc123XYZ"));
+        assert!(!is_valid_sid("bad&sid=1"));
+        assert!(!is_valid_sid(""));
+    }
+
+    #[test]
+    fn qts_auth_xml_parses_plain_and_cdata_responses() {
+        use crate::qts_auth::parse_auth_login_xml;
+
+        let cdata_admin = "<QDocRoot><authPassed><![CDATA[1]]></authPassed><username><![CDATA[admin]]></username><isAdmin><![CDATA[1]]></isAdmin></QDocRoot>";
+        assert_eq!(
+            parse_auth_login_xml(cdata_admin),
+            Some(QtsAuthOutcome::Admin("admin".into()))
+        );
+
+        let plain_user = "<QDocRoot><authPassed>1</authPassed><username>guest</username><isAdmin>0</isAdmin></QDocRoot>";
+        assert_eq!(
+            parse_auth_login_xml(plain_user),
+            Some(QtsAuthOutcome::NotAdmin)
+        );
+
+        let failed = "<QDocRoot><authPassed><![CDATA[0]]></authPassed></QDocRoot>";
+        assert_eq!(
+            parse_auth_login_xml(failed),
+            Some(QtsAuthOutcome::Unauthenticated)
+        );
+        assert_eq!(parse_auth_login_xml("not xml"), None);
     }
 }

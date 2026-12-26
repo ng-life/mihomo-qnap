@@ -8,7 +8,8 @@
 
 - **一体化开源管理面板**：内置官方 MetaCubeXD，支持远程订阅导入与刷新、本地 YAML 编辑、YAML 合并覆写、节点测速切换、连接与规则监控、实时内核日志以及内核启停/重启/一键回滚。
 - **走 QNAP QTS 代理访问**：通过 `QPKG_USE_PROXY` 与 `/mihomo-qnap/` 路径接入 QTS HTTP/HTTPS 端口、桌面 App 窗口与 myQNAPcloud，管理服务（`127.0.0.1:9090`）与 Mihomo 控制器（`127.0.0.1:9091`）均不直接对外暴露端口。
-- **单次认证、免填密钥**：保留独立的 HTTP Basic 管理员认证；所有 Clash REST API 与 WebSocket 实时流量/日志均通过 `/mihomo-qnap/clash/` 同源反代并由服务端自动注入控制器密钥，无需在前端二次输入 `secret`。
+- **纯 QTS 管理员免二次登录**：自动校验同源 QTS 会话 Cookie（`NAS_SID`）对应的管理员登录态，已登录 QTS 后台的管理员点击图标即可直接进入面板，无需 SSH 查密码，也不再弹出二次认证框；未登录 QTS 或非管理员用户仍会被拦截。
+- **免填控制器密钥**：所有 Clash REST API 与 WebSocket 实时流量/日志均通过 `/mihomo-qnap/clash/` 同源反代并由服务端自动注入控制器密钥，无需在前端手动填写 `secret`。
 - **安全校验与原子回滚**：安装启动后默认只运行管理服务，不自动启动未配置的内核；每次应用配置前均使用 `mihomo -t` 校验，校验或启动失败时自动保留/回滚至上一版可用配置。
 
 ## 环境要求
@@ -38,27 +39,18 @@
 
 ## 首次使用说明
 
-### 1. 获取管理员登录凭据
+### 1. 打开 MetaCubeXD 管理页面
 
-首次启动时，管理器会自动生成随机的 HTTP Basic 管理员账号密码，并仅以 `0600` 权限保存在私有目录中。请通过 SSH 登录 NAS 查看：
-
-```sh
-QPKG_ROOT="$(/sbin/getcfg mihomo-qnap Install_Path -f /etc/config/qpkg.conf)"
-sudo cat "$QPKG_ROOT/var/private/admin-auth.txt"
-```
-
-输出格式为 `admin:<随机密码>`。
-
-### 2. 打开 MetaCubeXD 管理页面
-
-任选以下任一方式访问（均走 QNAP QTS 代理路径 `/mihomo-qnap/`）：
+使用 **管理员账号** 登录 QTS 后台后，任选以下任一方式直接访问（无需二次输入账号密码，也无需 SSH 查看凭据）：
 
 - 在 **QTS 桌面** 或 **App Center** 中直接点击 **Mihomo** 图标打开；
-- 在浏览器访问 `http://<NAS-IP>:<QTS端口>/mihomo-qnap/` 或 `https://<NAS域名>:<HTTPS端口>/mihomo-qnap/`（支持 myQNAPcloud）。
+- 在已登录 QTS 的同一浏览器中访问 `http://<NAS-IP>:<QTS端口>/mihomo-qnap/` 或 `https://<NAS域名>:<HTTPS端口>/mihomo-qnap/`（支持 myQNAPcloud）。
 
-在浏览器弹出的认证框中输入 `admin-auth.txt` 中的用户名与密码即可进入面板。进入后无需手动配置后端地址或输入控制器密钥，面板会自动绑定当前域名下的同源代理端点。
+进入后无需手动配置后端地址或输入控制器密钥，面板会自动绑定当前域名下的同源代理端点。
 
-### 3. 导入配置并启动 Mihomo 内核
+> 若未登录 QTS 或当前登录的是非管理员账号，页面会提示先使用管理员账号登录 QTS 后台。退出 QTS 登录后，访问权限会在最多 30 秒内自动失效。
+
+### 2. 导入配置并启动 Mihomo 内核
 
 首次安装后尚未配置时，面板会自动跳转到 **配置（Profiles）** 页面，此时 Mihomo 内核处于停止状态：
 
@@ -67,14 +59,14 @@ sudo cat "$QPKG_ROOT/var/private/admin-auth.txt"
 
 激活时后端会自动合并已启用的 YAML 覆写、强制规范化控制器设置并执行 `mihomo -t` 校验；校验通过后即启动 Mihomo 内核。
 
-### 4. 客户端代理与日常管理
+### 3. 客户端代理与日常管理
 
 - **日常管理**：在 MetaCubeXD 中可切换代理节点、延迟测速、查看实时流量/连接/规则、查看内核实时日志、执行订阅刷新与激活，或在配置出错时使用 **回滚（Rollback）** 恢复上一版可用配置。
 - **局域网设备使用代理**：确保激活的 YAML 配置中包含所需代理端口与局域网访问设置（例如 `mixed-port: 7893`、`allow-lan: true`），然后在客户端设备将 HTTP / SOCKS5 代理指向 `<NAS-IP>:<mixed-port>` 即可。
 
 ## 升级与卸载
 
-- **从 `v1.1.x` 升级**：直接在 App Center 手动覆盖安装新版 `.qpkg`，原有配置与订阅会自动迁移到 `var/private/profiles/`。
+- **从 `v1.1.x` / `v1.2.0` 升级**：直接在 App Center 手动覆盖安装新版 `.qpkg`，原有配置与订阅会自动保留/迁移到 `var/private/profiles/`。
 - **从 `v1.0.x` 升级**：未带来源标记的旧自动生成配置不会自动启动内核，请在面板中重新导入配置并激活。
 - **卸载**：在 App Center 中移除即可；卸载过程会停止服务并自动清理 `/etc/app_proxy.conf` 中的托管代理规则。
 
@@ -82,9 +74,8 @@ sudo cat "$QPKG_ROOT/var/private/admin-auth.txt"
 
 所有敏感状态文件均保存在 `<Install_Path>/var/private/`（目录权限 `0700`，文件权限 `0600`）：
 
-- `admin-auth.txt`：管理页 HTTP Basic 登录凭据
 - `controller-secret.txt`：Mihomo 控制器密钥（仅服务端反代注入，不通过任何 HTTP API 暴露）
-- `panel-token.txt`：面板内部令牌（仅通过受 Basic Auth 保护的 `/config.js` 下发）
+- `panel-token.txt`：面板内部防 CSRF/CSWSH 令牌（仅在 QTS 管理员会话校验通过后由 `/config.js` 下发）
 - `profiles/`：多配置索引、本地/订阅配置与 YAML 合并覆写文件
 - `config.yaml` / `config.yaml.bak`：当前运行配置与上一版备份
 - `manager.log` / `kernel.log`：管理器与 Mihomo 内核日志
@@ -104,6 +95,10 @@ sudo cat "$QPKG_ROOT/var/private/admin-auth.txt"
   ```sh
   sudo /etc/init.d/mihomo-qnap.sh restart
   ```
+
+- **提示「请先登录 QNAP QTS 管理员后台」**：
+  1. 确认当前浏览器已使用管理员账号登录同一域名/端口的 QTS 后台；
+  2. 若刚刚修改过 QTS 系统管理端口，请执行 `sudo /etc/init.d/mihomo-qnap.sh restart` 让服务重新读取系统端口。
 
 - **访问 `/mihomo-qnap/` 返回 404 或 503**：
   1. 确认在 App Center 中 **Mihomo** 已处于启用状态；

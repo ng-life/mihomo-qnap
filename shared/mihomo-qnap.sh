@@ -159,6 +159,18 @@ start_service() {
         echo "MetaCubeXD files are missing."
         return 1
     }
+    QTS_AUTH_URLS="${MIHOMO_QTS_AUTH_URL_OVERRIDE:-}"
+    if [ -z "$QTS_AUTH_URLS" ]; then
+        QTS_WEB_PORT="8080"
+        if [ -x /sbin/getcfg ] && [ -f /etc/config/uLinux.conf ]; then
+            _cfg_port="$(/sbin/getcfg System 'Web Access Port' -d 8080 -f /etc/config/uLinux.conf 2>/dev/null)"
+            case "$_cfg_port" in
+              ''|*[!0-9]*) ;;
+              *) QTS_WEB_PORT="$_cfg_port" ;;
+            esac
+        fi
+        QTS_AUTH_URLS="http://127.0.0.1:58080/cgi-bin/authLogin.cgi,http://127.0.0.1:${QTS_WEB_PORT}/cgi-bin/authLogin.cgi"
+    fi
     umask 077
     # QTS does not guarantee a standalone nohup command. App Center invokes
     # this non-interactively, so detach stdin and background the manager.
@@ -169,6 +181,7 @@ start_service() {
         --ui-dir "$DATA_DIR/ui" \
         --listen "$MANAGER_LISTEN" \
         --controller-listen "$CONTROLLER_LISTEN" \
+        --qts-auth-url "$QTS_AUTH_URLS" \
         </dev/null >>"$LOG_FILE" 2>&1 &
     MANAGER_PID=$!
     echo "$MANAGER_PID" >"$PID_FILE"
