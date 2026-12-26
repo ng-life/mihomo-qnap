@@ -16,6 +16,7 @@ use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 use crate::{
     AppState, KernelEvent, KernelState, MANAGER_VERSION, activate_profile, download_subscription,
+    geodata::update_geodata_online,
     kernel_state_snapshot, now_millis,
     profiles::{
         ProfileMetaView, ProfileType, StoredProfile, compose_profile_yaml, default_name_for_url,
@@ -56,6 +57,7 @@ pub fn control_router() -> Router<AppState> {
         .route("/kernel/rollback", post(kernel_rollback))
         .route("/kernel/recover", post(kernel_recover))
         .route("/kernel/logs", get(kernel_logs_sse))
+        .route("/geo/update", post(geo_update))
         .route("/profiles", get(list_profiles).post(create_profile))
         .route("/profiles/import", post(import_profile))
         .route(
@@ -83,8 +85,23 @@ struct OkResponse {
     ok: bool,
 }
 
+#[derive(Serialize)]
+struct GeoUpdateResponse {
+    ok: bool,
+    files: Vec<&'static str>,
+}
+
 async fn control_health() -> Json<OkResponse> {
     Json(OkResponse { ok: true })
+}
+
+async fn geo_update(
+    State(state): State<AppState>,
+) -> Result<Json<GeoUpdateResponse>, ControlError> {
+    let files = update_geodata_online(&state)
+        .await
+        .map_err(|error| control_err(StatusCode::BAD_GATEWAY, error))?;
+    Ok(Json(GeoUpdateResponse { ok: true, files }))
 }
 
 #[derive(Serialize)]
@@ -129,6 +146,7 @@ async fn control_info(State(state): State<AppState>) -> Json<AgentInfo> {
             "profiles",
             "logs-sse",
             "kernel-control",
+            "geo-assets",
             "runtime-config",
             "config-sections",
         ],

@@ -11,6 +11,7 @@
 - **纯 QTS 管理员免二次登录**：自动校验同源 QTS 会话 Cookie（`NAS_SID`）对应的管理员登录态，已登录 QTS 后台的管理员点击图标即可直接进入面板，无需 SSH 查密码，也不再弹出二次认证框；未登录 QTS 或非管理员用户仍会被拦截。
 - **免填控制器密钥**：所有 Clash REST API 与 WebSocket 实时流量/日志均通过 `/mihomo-qnap/clash/` 同源反代并由服务端自动注入控制器密钥，无需在前端手动填写 `secret`。
 - **安全校验与原子回滚**：安装启动后默认只运行管理服务，不自动启动未配置的内核；每次应用配置前均使用 `mihomo -t` 校验，校验或启动失败时自动保留/回滚至上一版可用配置。
+- **内置 Geo 数据库、离线可用**：安装包已预置校验过的 `geoip.metadb`、`geosite.dat`、`geoip.dat` 与 `ASN.mmdb`（存放于 `var/geodata/`，启动与校验前自动释放并修复受损文件）；即使 NAS 无法直连 GitHub 或 Geo/订阅在线更新失败，也不会阻塞配置校验与 Mihomo 启动。
 
 ## 环境要求
 
@@ -61,21 +62,23 @@
 
 ### 3. 客户端代理与日常管理
 
-- **日常管理**：在 MetaCubeXD 中可切换代理节点、延迟测速、查看实时流量/连接/规则、查看内核实时日志、执行订阅刷新与激活，或在配置出错时使用 **回滚（Rollback）** 恢复上一版可用配置。
+- **日常管理**：在 MetaCubeXD 中可切换代理节点、延迟测速、查看实时流量/连接/规则、查看内核实时日志、执行订阅刷新与激活、在线更新 Geo 数据库，或在配置出错时使用 **回滚（Rollback）** 恢复上一版可用配置。
+- **离线/更新失败兜底**：内置 Geo 数据库可在无外网访问 GitHub 时直接通过 `GEOIP`/`GEOSITE`/`IP-ASN` 规则校验与启动；点击更新 Geo 数据库或启动时刷新订阅失败时，会自动保留现有内置数据库与缓存配置，不影响内核启动与运行。
 - **局域网设备使用代理**：确保激活的 YAML 配置中包含所需代理端口与局域网访问设置（例如 `mixed-port: 7893`、`allow-lan: true`），然后在客户端设备将 HTTP / SOCKS5 代理指向 `<NAS-IP>:<mixed-port>` 即可。
 
 ## 升级与卸载
 
-- **从 `v1.1.x` / `v1.2.0` 升级**：直接在 App Center 手动覆盖安装新版 `.qpkg`，原有配置与订阅会自动保留/迁移到 `var/private/profiles/`。
+- **从 `v1.1.x` / `v1.2.0` / `v1.2.1` 升级**：直接在 App Center 手动覆盖安装新版 `.qpkg`，原有配置与订阅会自动保留/迁移到 `var/private/profiles/`，同时会自动更新内置 Geo 数据库并清理旧版本残留的异常文件。
 - **从 `v1.0.x` 升级**：未带来源标记的旧自动生成配置不会自动启动内核，请在面板中重新导入配置并激活。
 - **卸载**：在 App Center 中移除即可；卸载过程会停止服务并自动清理 `/etc/app_proxy.conf` 中的托管代理规则。
 
 ## 目录与安全说明
 
-所有敏感状态文件均保存在 `<Install_Path>/var/private/`（目录权限 `0700`，文件权限 `0600`）：
+内置只读 Geo 数据库存放在 `<Install_Path>/var/geodata/`，运行期 Mihomo 实际加载的 Geo 数据库位于 `<Install_Path>/var/`。所有敏感状态文件均保存在 `<Install_Path>/var/private/`（目录权限 `0700`，文件权限 `0600`）：
 
 - `controller-secret.txt`：Mihomo 控制器密钥（仅服务端反代注入，不通过任何 HTTP API 暴露）
 - `panel-token.txt`：面板内部防 CSRF/CSWSH 令牌（仅在 QTS 管理员会话校验通过后由 `/config.js` 下发）
+- `bundled-geodata.sha256`：已释放内置 Geo 数据库的版本摘要标记
 - `profiles/`：多配置索引、本地/订阅配置与 YAML 合并覆写文件
 - `config.yaml` / `config.yaml.bak`：当前运行配置与上一版备份
 - `manager.log` / `kernel.log`：管理器与 Mihomo 内核日志

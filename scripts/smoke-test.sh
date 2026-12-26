@@ -71,12 +71,15 @@ PY
 qts_auth_pid=$!
 curl -fsS --retry 10 --retry-connrefused -o /dev/null "http://127.0.0.1:$qts_auth_port/cgi-bin/authLogin.cgi?sid=admin-sid-valid"
 
-mkdir -p "$test_root/bin" "$test_root/var/ui" "$test_root/source"
+mkdir -p "$test_root/bin" "$test_root/var/ui" "$test_root/var/geodata" "$test_root/source"
 cp "$project_dir/x86_64/bin/mihomo" "$test_root/bin/mihomo"
 cp "$project_dir/x86_64/bin/mihomo-qnap-manager" "$test_root/bin/mihomo-qnap-manager"
 cp "$project_dir/shared/mihomo-qnap.sh" "$test_root/mihomo-qnap.sh"
 cp -a "$project_dir/shared/var/ui"/. "$test_root/var/ui/"
+cp -a "$project_dir/shared/var/geodata"/. "$test_root/var/geodata/"
 printf 'legacy startup log\n' >"$test_root/var/manager.log"
+# Simulate a truncated partial GeoIP download left behind by an earlier timeout
+printf 'truncated-partial-download' >"$test_root/var/geoip.metadb"
 
 QPKG_ROOT_OVERRIDE="$test_root" \
 MIHOMO_ENABLE_OVERRIDE=TRUE \
@@ -90,6 +93,13 @@ manager_pid="$(cat "$private_dir/manager.pid")"
 [[ ! -e "$test_root/var/manager.log" ]]
 grep -Fq 'legacy startup log' "$private_dir/manager.log"
 [[ ! -e "$private_dir/admin-auth.txt" ]]
+
+# Verify bundled GeoX databases were seeded and truncated geoip.metadb was repaired
+for geo_file in geoip.metadb geosite.dat geoip.dat ASN.mmdb; do
+  [[ -s "$test_root/var/$geo_file" ]] || { echo "Missing seeded GeoX file: $geo_file" >&2; exit 1; }
+done
+[[ "$(stat -c '%s' "$test_root/var/geoip.metadb")" -gt 1048576 ]] || { echo "geoip.metadb was not repaired" >&2; exit 1; }
+[[ "$(stat -c '%a' "$private_dir/bundled-geodata.sha256")" == "600" ]]
 
 # Public health endpoint works; all UI, control, and Clash proxy routes reject requests without NAS_SID
 curl -fsS "http://127.0.0.1:$manager_port/healthz" | grep -Fxq ok
@@ -149,6 +159,7 @@ curl -fsS --config "$panel_curl" "http://127.0.0.1:$manager_port/api/control/inf
 grep -Fq '"hasAgent":true' "$test_root/info.json"
 grep -Fq '"profiles"' "$test_root/info.json"
 grep -Fq '"kernel-control"' "$test_root/info.json"
+grep -Fq '"geo-assets"' "$test_root/info.json"
 curl -fsS --config "$panel_curl" "http://127.0.0.1:$manager_port/api/control/kernel/status" >"$test_root/kstatus.json"
 grep -Fq '"status":"stopped"' "$test_root/kstatus.json"
 
@@ -169,12 +180,22 @@ yaml = f"""mixed-port: {sys.argv[1]}
 allow-lan: false
 mode: rule
 log-level: warning
+geo-auto-update: true
+geox-url:
+  mmdb: http://127.0.0.1:1/offline
+  asn: http://127.0.0.1:1/offline
+  geoip: http://127.0.0.1:1/offline
+  geosite: http://127.0.0.1:1/offline
 external-controller: 0.0.0.0:19999
 external-ui: /tmp/unsafe-ui
 secret: explicit-smoke-test-placeholder
 proxies: []
 proxy-groups: []
 rules:
+  - GEOIP,cn,DIRECT,no-resolve
+  - GEOIP,telegram,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - IP-ASN,13335,DIRECT,no-resolve
   - MATCH,DIRECT
 """
 print(json.dumps({"name": "smoke-local", "content": yaml}))
@@ -193,6 +214,19 @@ curl -fsS --config "$panel_curl" \
   -X POST "http://127.0.0.1:$manager_port/api/control/profiles/$profile_id/activate" >"$test_root/kstatus.json"
 grep -Fq '"status":"running"' "$test_root/kstatus.json"
 kernel_pid="$(cat "$private_dir/kernel.pid")"
+
+# Simulate post-startup Geo corruption (atomic replace to avoid truncating mmap'd inode) and verify validate heals it
+printf 'corrupt' >"$test_root/var/geoip.metadb.corrupt"
+mv "$test_root/var/geoip.metadb.corrupt" "$test_root/var/geoip.metadb"
+curl -fsS --config "$panel_curl" \
+  -X POST "http://127.0.0.1:$manager_port/api/control/profiles/$profile_id/validate" | grep -Fq '"valid":true'
+[[ "$(stat -c '%s' "$test_root/var/geoip.metadb")" -gt 1048576 ]] || { echo "geoip.metadb was not healed on validate" >&2; exit 1; }
+
+# Verify failed online Geo update returns error without stopping the running kernel or damaging bundled data
+geo_update_code="$(curl -sS --config "$panel_curl" -o "$test_root/geo-update.json" -w '%{http_code}' -X POST "http://127.0.0.1:$manager_port/api/control/geo/update")"
+[[ "$geo_update_code" == "502" ]] || { echo "Expected 502 on offline geo update, got $geo_update_code" >&2; exit 1; }
+curl -fsS --config "$panel_curl" "http://127.0.0.1:$manager_port/api/control/kernel/status" | grep -Fq '"status":"running"'
+[[ "$(stat -c '%s' "$test_root/var/geoip.metadb")" -gt 1048576 ]] || { echo "geoip.metadb damaged after failed geo update" >&2; exit 1; }
 
 # Normalized config enforces loopback controller & secret override
 grep -Fq "external-controller: 127.0.0.1:$controller_port" "$private_dir/config.yaml"
@@ -315,7 +349,7 @@ if grep -Fq "$source_url" "$test_root/status.json"; then
 fi
 
 # Verify private permissions
-for private_file in controller-secret.txt panel-token.txt config.yaml source-mode.txt source-url.txt kernel.pid; do
+for private_file in controller-secret.txt panel-token.txt config.yaml source-mode.txt source-url.txt bundled-geodata.sha256 kernel.pid; do
   [[ "$(stat -c '%a' "$private_dir/$private_file")" == "600" ]] || { echo "Bad mode on $private_file" >&2; exit 1; }
 done
 [[ "$(stat -c '%a' "$private_dir")" == "700" ]]

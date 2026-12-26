@@ -61,6 +61,8 @@ tar -xf "$work_dir/data.tar" -C "$work_dir/data"
 for required in \
   .qpkg_icon.gif .qpkg_icon_80.gif .qpkg_icon_gray.gif \
   bin/mihomo bin/mihomo-qnap-manager mihomo-qnap.sh var/ui/index.html \
+  var/geodata/geoip.metadb var/geodata/geosite.dat var/geodata/geoip.dat \
+  var/geodata/ASN.mmdb var/geodata/SHA256SUMS \
   licenses/MiHoMo-LICENSE licenses/METACUBEXD-LICENSE; do
   [[ -e "$work_dir/data/$required" ]] || { echo "Missing $required" >&2; exit 1; }
 done

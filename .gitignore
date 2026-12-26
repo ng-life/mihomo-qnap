@@ -1,6 +1,7 @@
 /build/
 /target/
 /shared/var/ui/
+/shared/var/geodata/
 /shared/licenses/MiHoMo-LICENSE
 /shared/licenses/METACUBEXD-LICENSE
 /x86_64/bin/mihomo

@@ -1,4 +1,5 @@
 mod control;
+mod geodata;
 mod profiles;
 mod proxy;
 mod qts_auth;
@@ -254,7 +255,6 @@ async fn main() {
         eprintln!("cannot initialize manager: {error}");
         std::process::exit(1);
     }
-    resume_configured_kernel(&state).await;
 
     let control_routes = Router::new()
         .nest("/api/control", control::control_router())
@@ -291,6 +291,10 @@ async fn main() {
             eprintln!("cannot bind management server to {address}: {error}");
             std::process::exit(1);
         });
+    let resume_state = state.clone();
+    tokio::spawn(async move {
+        resume_configured_kernel(&resume_state).await;
+    });
     println!("Mihomo QNAP manager listening on http://{address}");
     if let Err(error) = axum::serve(listener, ServiceExt::<Request>::into_make_service(service))
         .with_graceful_shutdown(shutdown_signal(state.clone()))
@@ -370,6 +374,7 @@ async fn initialize(state: &AppState) -> Result<(), String> {
     }
     ensure_secret(&state.inner.controller_secret_path, "controller secret").await?;
     ensure_secret(&state.inner.panel_token_path, "panel token").await?;
+    geodata::ensure_bundled_geodata(state, false).await?;
     migrate_legacy_state_if_needed(
         &state.inner.profiles_dir,
         &state.inner.config_path,
@@ -831,7 +836,7 @@ pub async fn validate_raw_config(state: &AppState, raw: &str) -> Result<(), Stri
     result
 }
 
-async fn validate_candidate(state: &AppState, path: &Path) -> Result<(), String> {
+async fn run_mihomo_test(state: &AppState, path: &Path) -> Result<(bool, String), String> {
     let output = Command::new(&state.inner.mihomo_path)
         .arg("-t")
         .arg("-d")
@@ -842,16 +847,42 @@ async fn validate_candidate(state: &AppState, path: &Path) -> Result<(), String>
         .await
         .map_err(|error| format!("无法执行 Mihomo 配置检查：{error}"))?;
     if output.status.success() {
-        return Ok(());
+        return Ok((true, String::new()));
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let source = if stderr.trim().is_empty() {
-        stdout
+    let combined = if stderr.trim().is_empty() {
+        stdout.into_owned()
+    } else if stdout.trim().is_empty() {
+        stderr.into_owned()
     } else {
-        stderr
+        format!("{stderr}\n{stdout}")
     };
-    let detail = source.lines().take(6).collect::<Vec<_>>().join(" ");
+    Ok((false, combined))
+}
+
+async fn validate_candidate(state: &AppState, path: &Path) -> Result<(), String> {
+    let _ = geodata::ensure_bundled_geodata(state, false).await;
+    let (ok, mut output_text) = run_mihomo_test(state, path).await?;
+    if ok {
+        return Ok(());
+    }
+    if geodata::output_mentions_geo_error(&output_text)
+        && state.inner.data_dir.join("geodata").is_dir()
+    {
+        let _ = geodata::ensure_bundled_geodata(state, true).await;
+        let (retry_ok, retry_output) = run_mihomo_test(state, path).await?;
+        if retry_ok {
+            return Ok(());
+        }
+        output_text = retry_output;
+    }
+    let detail = output_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ");
     Err(if detail.is_empty() {
         "Mihomo 拒绝了该配置".into()
     } else {
@@ -1107,26 +1138,62 @@ async fn resume_configured_kernel(state: &AppState) {
     {
         let result = match profile.profile_type {
             ProfileType::Remote => match profile.url.as_deref() {
-                Some(url) => match download_subscription(state, url).await {
-                    Ok(fetched) => {
-                        let _ = write_profile_content(
-                            &state.inner.profiles_dir,
-                            &active_id,
-                            &fetched.content,
-                        )
-                        .await;
-                        activate_profile(state, &active_id).await
-                    }
-                    Err(download_error) if state.inner.config_path.is_file() => {
-                        let start_result = start_kernel(state).await;
-                        if start_result.is_ok() {
-                            *state.inner.last_error.write().await =
-                                Some(format!("订阅刷新失败，已使用缓存配置：{download_error}"));
+                Some(url) => {
+                    let fetch_outcome = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        download_subscription(state, url),
+                    )
+                    .await;
+                    match fetch_outcome {
+                        Ok(Ok(fetched)) => {
+                            let previous_content =
+                                read_profile_content(&state.inner.profiles_dir, &active_id)
+                                    .await
+                                    .ok();
+                            let _ = write_profile_content(
+                                &state.inner.profiles_dir,
+                                &active_id,
+                                &fetched.content,
+                            )
+                            .await;
+                            match activate_profile(state, &active_id).await {
+                                Ok(()) => Ok(()),
+                                Err(activate_err) => {
+                                    if let Some(old_content) = previous_content {
+                                        let _ = write_profile_content(
+                                            &state.inner.profiles_dir,
+                                            &active_id,
+                                            &old_content,
+                                        )
+                                        .await;
+                                    }
+                                    if state.inner.config_path.is_file() {
+                                        let start_result = start_kernel(state).await;
+                                        if start_result.is_ok() {
+                                            *state.inner.last_error.write().await = Some(format!(
+                                                "启动时订阅更新失败，已使用本地缓存配置启动：{activate_err}"
+                                            ));
+                                        }
+                                        start_result
+                                    } else {
+                                        Err(activate_err)
+                                    }
+                                }
+                            }
                         }
-                        start_result
+                        Ok(Err(download_error)) => {
+                            resume_remote_fallback(state, &active_id, download_error).await
+                        }
+                        Err(_) => {
+                            resume_remote_fallback(
+                                state,
+                                &active_id,
+                                "订阅下载超时（10 秒）".into(),
+                            )
+                            .await
+                        }
                     }
-                    Err(error) => Err(error),
-                },
+                }
                 None => Err("订阅 URL 不存在".into()),
             },
             ProfileType::Local => {
@@ -1157,20 +1224,58 @@ async fn resume_configured_kernel(state: &AppState) {
             }
         }
         Some("url") => match fs::read_to_string(&state.inner.source_url_path).await {
-            Ok(url) => match download_subscription(state, url.trim()).await {
-                Ok(fetched) => {
-                    apply_legacy_raw_config(state, &fetched.content, "url", Some(url.trim())).await
-                }
-                Err(download_error) if state.inner.config_path.is_file() => {
-                    let start_result = start_kernel(state).await;
-                    if start_result.is_ok() {
-                        *state.inner.last_error.write().await =
-                            Some(format!("订阅刷新失败，已使用缓存配置：{download_error}"));
+            Ok(url) => {
+                let fetch_outcome = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    download_subscription(state, url.trim()),
+                )
+                .await;
+                match fetch_outcome {
+                    Ok(Ok(fetched)) => {
+                        match apply_legacy_raw_config(
+                            state,
+                            &fetched.content,
+                            "url",
+                            Some(url.trim()),
+                        )
+                        .await
+                        {
+                            Ok(()) => Ok(()),
+                            Err(apply_err) if state.inner.config_path.is_file() => {
+                                let start_result = start_kernel(state).await;
+                                if start_result.is_ok() {
+                                    *state.inner.last_error.write().await = Some(format!(
+                                        "启动时订阅更新失败，已使用本地缓存配置启动：{apply_err}"
+                                    ));
+                                }
+                                start_result
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
-                    start_result
+                    Ok(Err(download_error)) if state.inner.config_path.is_file() => {
+                        let start_result = start_kernel(state).await;
+                        if start_result.is_ok() {
+                            *state.inner.last_error.write().await = Some(format!(
+                                "启动时订阅更新失败，已使用本地缓存配置启动：{download_error}"
+                            ));
+                        }
+                        start_result
+                    }
+                    Err(_) if state.inner.config_path.is_file() => {
+                        let start_result = start_kernel(state).await;
+                        if start_result.is_ok() {
+                            *state.inner.last_error.write().await = Some(
+                                "启动时订阅更新失败，已使用本地缓存配置启动：订阅下载超时（10 秒）"
+                                    .into(),
+                            );
+                        }
+                        start_result
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err("订阅下载超时（10 秒）".into()),
                 }
-                Err(error) => Err(error),
-            },
+            }
             Err(_) => Err("订阅 URL 文件不存在".into()),
         },
         _ => Ok(()),
@@ -1179,6 +1284,29 @@ async fn resume_configured_kernel(state: &AppState) {
         *state.inner.last_error.write().await = Some(error);
     }
     state.broadcast_state(kernel_state_snapshot(state).await);
+}
+
+async fn resume_remote_fallback(
+    state: &AppState,
+    active_id: &str,
+    download_error: String,
+) -> Result<(), String> {
+    let fallback_result = match activate_profile(state, active_id).await {
+        Ok(()) => Ok(()),
+        Err(activate_err) => {
+            if state.inner.config_path.is_file() {
+                start_kernel(state).await
+            } else {
+                Err(activate_err)
+            }
+        }
+    };
+    if fallback_result.is_ok() {
+        *state.inner.last_error.write().await = Some(format!(
+            "启动时订阅更新失败，已使用本地缓存配置启动：{download_error}"
+        ));
+    }
+    fallback_result
 }
 
 async fn read_source_mode(state: &AppState) -> Result<Option<String>, String> {
@@ -1199,6 +1327,7 @@ async fn start_kernel(state: &AppState) -> Result<(), String> {
     if state.inner.child.lock().await.is_some() {
         return Ok(());
     }
+    let _ = geodata::ensure_bundled_geodata(state, false).await;
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1625,5 +1754,71 @@ mod tests {
             Some(QtsAuthOutcome::Unauthenticated)
         );
         assert_eq!(parse_auth_login_xml("not xml"), None);
+    }
+
+    #[test]
+    fn geodata_plausibility_check_validates_mmdb_and_dat() {
+        let dir = std::env::temp_dir().join(format!(
+            "mihomo-qnap-geo-test-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let truncated = dir.join("truncated.metadb");
+        std::fs::write(&truncated, b"truncated-partial").unwrap();
+        assert!(!geodata::is_plausible_geo_file(&truncated, true));
+
+        let fake_mmdb = dir.join("valid.metadb");
+        let mut mmdb_bytes = vec![0_u8; 8192];
+        mmdb_bytes.extend_from_slice(geodata::MMDB_MARKER);
+        std::fs::write(&fake_mmdb, &mmdb_bytes).unwrap();
+        assert!(geodata::is_plausible_geo_file(&fake_mmdb, true));
+
+        let small_dat = dir.join("small.dat");
+        std::fs::write(&small_dat, vec![0_u8; 1024]).unwrap();
+        assert!(!geodata::is_plausible_geo_file(&small_dat, false));
+
+        let valid_dat = dir.join("valid.dat");
+        std::fs::write(&valid_dat, vec![0_u8; 70_000]).unwrap();
+        assert!(geodata::is_plausible_geo_file(&valid_dat, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn geodata_seeding_heals_corrupted_file_and_cleans_shadow() {
+        let root = std::env::temp_dir().join(format!(
+            "mihomo-qnap-geo-seed-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        let data_dir = root.join("var");
+        let bundled_dir = data_dir.join("geodata");
+        let private_dir = data_dir.join("private");
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::create_dir_all(&private_dir).unwrap();
+
+        let mut valid_mmdb = vec![1_u8; 8192];
+        valid_mmdb.extend_from_slice(geodata::MMDB_MARKER);
+        std::fs::write(bundled_dir.join("geoip.metadb"), &valid_mmdb).unwrap();
+        std::fs::write(bundled_dir.join("SHA256SUMS"), "abc123  geoip.metadb\n").unwrap();
+
+        // Simulate a truncated download and a stale Country.mmdb shadow file.
+        std::fs::write(data_dir.join("geoip.metadb"), b"corrupt").unwrap();
+        std::fs::write(data_dir.join("Country.mmdb"), b"stale-shadow").unwrap();
+
+        geodata::ensure_bundled_geodata_in_dirs(&data_dir, &private_dir, false)
+            .await
+            .expect("seeding should succeed");
+
+        assert!(geodata::is_plausible_geo_file(
+            &data_dir.join("geoip.metadb"),
+            true
+        ));
+        assert!(!data_dir.join("Country.mmdb").exists());
+        assert!(private_dir.join("bundled-geodata.sha256").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

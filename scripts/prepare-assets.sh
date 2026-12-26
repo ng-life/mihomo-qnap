@@ -39,6 +39,83 @@ if [[ ! -f "$project_dir/shared/var/ui/index.html" ]]; then
   mv "$work_dir/ui-flat" "$project_dir/shared/var/ui"
 fi
 
+fetch_verified_geo() {
+  local upstream_name="$1"
+  local local_name="$2"
+  local base_urls=(
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest"
+    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release"
+  )
+  local attempt base_url expected_sha
+  for attempt in 1 2 3; do
+    for base_url in "${base_urls[@]}"; do
+      rm -f "$work_dir/${upstream_name}.sha256sum" "$work_dir/${upstream_name}"
+      if curl -fL --retry 2 --max-time 60 -o "$work_dir/${upstream_name}.sha256sum" \
+          "${base_url}/${upstream_name}.sha256sum" \
+        && read -r expected_sha _ <"$work_dir/${upstream_name}.sha256sum" \
+        && [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]] \
+        && curl -fL --retry 2 --max-time 120 -o "$work_dir/${upstream_name}" \
+          "${base_url}/${upstream_name}" \
+        && echo "${expected_sha,,}  $work_dir/${upstream_name}" | sha256sum -c -; then
+        mv "$work_dir/${upstream_name}" "$project_dir/shared/var/geodata/${local_name}"
+        chmod 0755 "$project_dir/shared/var/geodata/${local_name}"
+        printf '%s  %s\n' "${expected_sha,,}" "${local_name}" \
+          >>"$project_dir/shared/var/geodata/SHA256SUMS"
+        return 0
+      fi
+    done
+    sleep 2
+  done
+  echo "Failed to download and verify geodata asset: ${upstream_name}" >&2
+  return 1
+}
+
+rm -rf "$project_dir/shared/var/geodata"
+mkdir -p "$project_dir/shared/var/geodata"
+: >"$project_dir/shared/var/geodata/SHA256SUMS"
+fetch_verified_geo "geoip.metadb" "geoip.metadb"
+fetch_verified_geo "geosite.dat" "geosite.dat"
+fetch_verified_geo "geoip.dat" "geoip.dat"
+fetch_verified_geo "GeoLite2-ASN.mmdb" "ASN.mmdb"
+chmod 0755 "$project_dir/shared/var/geodata/SHA256SUMS"
+
+mkdir -p "$work_dir/geo-check"
+cp -a "$project_dir/shared/var/geodata"/. "$work_dir/geo-check/"
+cat >"$work_dir/geo-mmdb.yaml" <<'EOF'
+mixed-port: 7893
+mode: rule
+geodata-mode: false
+geox-url:
+  mmdb: http://127.0.0.1:1/offline
+  asn: http://127.0.0.1:1/offline
+  geoip: http://127.0.0.1:1/offline
+  geosite: http://127.0.0.1:1/offline
+rules:
+  - GEOIP,cn,DIRECT,no-resolve
+  - GEOIP,telegram,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - IP-ASN,13335,DIRECT,no-resolve
+  - MATCH,DIRECT
+EOF
+cat >"$work_dir/geo-dat.yaml" <<'EOF'
+mixed-port: 7893
+mode: rule
+geodata-mode: true
+geox-url:
+  mmdb: http://127.0.0.1:1/offline
+  asn: http://127.0.0.1:1/offline
+  geoip: http://127.0.0.1:1/offline
+  geosite: http://127.0.0.1:1/offline
+rules:
+  - GEOIP,cn,DIRECT,no-resolve
+  - GEOIP,telegram,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - IP-ASN,13335,DIRECT,no-resolve
+  - MATCH,DIRECT
+EOF
+"$project_dir/x86_64/bin/mihomo" -t -d "$work_dir/geo-check" -f "$work_dir/geo-mmdb.yaml"
+"$project_dir/x86_64/bin/mihomo" -t -d "$work_dir/geo-check" -f "$work_dir/geo-dat.yaml"
+
 mkdir -p "$project_dir/shared/licenses" "$project_dir/icons"
 rm -f "$project_dir/shared/licenses/ZASHBOARD-LICENSE"
 curl -fsSL "https://raw.githubusercontent.com/MetaCubeX/mihomo/v${mihomo_version}/LICENSE" \
