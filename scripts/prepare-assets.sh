@@ -8,9 +8,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mihomo_version="1.19.30"
+mihomo_version="1.19.36"
 mihomo_asset="mihomo-linux-amd64-v1-go123-v${mihomo_version}.gz"
-mihomo_sha256="4c993d90d9ed4101e99af836d17a56bd3ddd508e90ec83f6d9a3d1833fb63422"
+mihomo_sha256="4e8ad88cdbe27b8c7b166624bdf8dc52124ac10fbf920cdeaff7e3217e805eb5"
 metacubexd_version="1.281.1"
 metacubexd_asset="compressed-dist.tgz"
 metacubexd_sha256="fc9da9bdeebfad817584379cb955d38188417a961e3ba2f0a345de1cdf9b0b1e"
