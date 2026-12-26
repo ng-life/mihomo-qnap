@@ -109,8 +109,13 @@
 #PKG_MAIN_REMOVE="{
 #}"
 #
-#PKG_POST_REMOVE="{
-#}"
+PKG_POST_REMOVE="{
+    if [ -f /etc/app_proxy.conf ]; then
+        /bin/sed -i '/^# >>> mihomo-qnap >>>/,/^# <<< mihomo-qnap <<</d' /etc/app_proxy.conf 2>/dev/null || true
+        [ -x /usr/local/apache/bin/apache_proxy ] && /usr/local/apache/bin/apache_proxy -k graceful -f /etc/apache-sys-proxy.conf >/dev/null 2>&1 || true
+        [ -x /usr/local/apache/bin/apache_proxys ] && /usr/local/apache/bin/apache_proxys -k graceful -f /etc/apache-sys-proxy-ssl.conf >/dev/null 2>&1 || true
+    fi
+}"
 #
 ######################################################################
 # Define any package specific initialization that shall be performed

@@ -17,16 +17,28 @@ cleanup() { find "$work_dir" -depth -delete 2>/dev/null || true; }
 trap cleanup EXIT
 mkdir "$work_dir/data"
 archive_valid=false
-for attempt in 1 2 3; do
-  control_dir="$work_dir/control-$attempt"
-  mkdir "$control_dir"
-  if qbuild --extract "$package" "$control_dir" >/dev/null \
-      && { gzip -cd "$control_dir/data.tar.gz" >"$work_dir/data.tar" 2>/dev/null || [[ -s "$work_dir/data.tar" ]]; } \
-      && tar -tf "$work_dir/data.tar" >"$work_dir/manifest.unsorted" 2>/dev/null; then
-    archive_valid=true
-    break
+control_dir="$work_dir/control"
+mkdir "$control_dir"
+qbuild --extract "$package" "$control_dir" >/dev/null
+if gzip -cd "$control_dir/data.tar.gz" >"$work_dir/data.tar" 2>/dev/null \
+    && tar -tf "$work_dir/data.tar" >"$work_dir/manifest.unsorted" 2>/dev/null; then
+  archive_valid=true
+else
+  # QDK's embedded `dd | cat | dd bs=1024 count=...` can suffer pipe short-reads
+  # on larger payloads; fall back to exact byte-offset extraction from the QPKG header.
+  header="$(sed -n '1,/^exit 1/p' "$package")"
+  script_len="$(sed -n 's/^script_len=\([0-9][0-9]*\)$/\1/p' <<<"$header" | head -n 1)"
+  ctrl_len="$(sed -n 's/^offset=\$(.*script_len + \([0-9][0-9]*\))$/\1/p' <<<"$header" | head -n 1)"
+  data_len="$(sed -n 's/.*f\.seek(\([0-9][0-9]*\)).*/\1/p' <<<"$header" | head -n 1)"
+  if [[ -n "$script_len" && -n "$ctrl_len" && -n "$data_len" ]]; then
+    data_offset="$((script_len + ctrl_len))"
+    if dd if="$package" bs=65536 iflag=skip_bytes,count_bytes skip="$data_offset" count="$data_len" 2>/dev/null \
+        | gzip -cd >"$work_dir/data.tar" \
+        && tar -tf "$work_dir/data.tar" >"$work_dir/manifest.unsorted" 2>/dev/null; then
+      archive_valid=true
+    fi
   fi
-done
+fi
 [[ "$archive_valid" == true ]] || { echo "Cannot extract a complete QPKG data archive" >&2; exit 1; }
 sort "$work_dir/manifest.unsorted" >"$work_dir/manifest.txt"
 tar --numeric-owner -tvf "$work_dir/data.tar" >"$work_dir/ownership.txt"
@@ -48,8 +60,8 @@ tar -xf "$work_dir/data.tar" -C "$work_dir/data"
 
 for required in \
   .qpkg_icon.gif .qpkg_icon_80.gif .qpkg_icon_gray.gif \
-  bin/mihomo bin/mihomo-qnap-manager mihomo-qnap.sh index.html var/ui/index.html \
-  licenses/MiHoMo-LICENSE licenses/ZASHBOARD-LICENSE; do
+  bin/mihomo bin/mihomo-qnap-manager mihomo-qnap.sh var/ui/index.html \
+  licenses/MiHoMo-LICENSE licenses/METACUBEXD-LICENSE; do
   [[ -e "$work_dir/data/$required" ]] || { echo "Missing $required" >&2; exit 1; }
 done
 

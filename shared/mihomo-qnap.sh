@@ -13,9 +13,16 @@ PID_FILE="$PRIVATE_DIR/manager.pid"
 LOG_FILE="$PRIVATE_DIR/manager.log"
 MANAGER="$QPKG_ROOT/bin/mihomo-qnap-manager"
 MIHOMO="$QPKG_ROOT/bin/mihomo"
-MANAGER_LISTEN="${MIHOMO_MANAGER_LISTEN_OVERRIDE:-0.0.0.0:9090}"
-CONTROLLER_LISTEN="${MIHOMO_CONTROLLER_LISTEN_OVERRIDE:-0.0.0.0:9091}"
+MANAGER_LISTEN="${MIHOMO_MANAGER_LISTEN_OVERRIDE:-127.0.0.1:9090}"
+CONTROLLER_LISTEN="${MIHOMO_CONTROLLER_LISTEN_OVERRIDE:-127.0.0.1:9091}"
 HEALTH_URL="${MIHOMO_HEALTH_URL_OVERRIDE:-http://127.0.0.1:9090/healthz}"
+APP_PROXY_CONF="/etc/app_proxy.conf"
+PANEL_PROXY="/usr/local/apache/bin/apache_proxy"
+PANEL_PROXYS="/usr/local/apache/bin/apache_proxys"
+PANEL_CONF="/etc/apache-sys-proxy.conf"
+PANEL_CONF_SSL="/etc/apache-sys-proxy-ssl.conf"
+PROXY_BEGIN="# >>> mihomo-qnap >>>"
+PROXY_END="# <<< mihomo-qnap <<<"
 export QNAP_QPKG="$QPKG_NAME"
 
 read_manager_pid() {
@@ -47,8 +54,85 @@ health_ready() {
     fi
 }
 
+reload_qts_proxy() {
+    [ -x "$PANEL_PROXY" ] && "$PANEL_PROXY" -k graceful -f "$PANEL_CONF" >/dev/null 2>&1 || true
+    [ -x "$PANEL_PROXYS" ] && "$PANEL_PROXYS" -k graceful -f "$PANEL_CONF_SSL" >/dev/null 2>&1 || true
+}
+
+strip_qts_proxy_block() {
+    [ -f "$APP_PROXY_CONF" ] || return 0
+    sed -i "/^# >>> mihomo-qnap >>>/,/^# <<< mihomo-qnap <<</d" "$APP_PROXY_CONF" 2>/dev/null || true
+    sed -i '/^[[:space:]]*ProxyPass[[:space:]]\+"\{0,1\}\/mihomo-qnap"\{0,1\}[[:space:]]/d' "$APP_PROXY_CONF" 2>/dev/null || true
+}
+
+write_qts_proxy_full() {
+    _port="$1"
+    cat >>"$APP_PROXY_CONF" <<EOF
+$PROXY_BEGIN
+RewriteEngine On
+RewriteRule ^/mihomo-qnap\$ /mihomo-qnap/ [R=302,L]
+RewriteCond %{HTTP:Upgrade} =websocket [NC]
+RewriteCond %{HTTP:Connection} upgrade [NC]
+RewriteRule ^/mihomo-qnap/(.*)\$ ws://127.0.0.1:${_port}/\$1 [P,L]
+ProxyPass /mihomo-qnap/api/control/kernel/logs http://127.0.0.1:${_port}/api/control/kernel/logs retry=0 timeout=86400 flushpackets=on
+ProxyPass /mihomo-qnap/ http://127.0.0.1:${_port}/ retry=0
+ProxyPassReverse /mihomo-qnap/ http://127.0.0.1:${_port}/
+$PROXY_END
+EOF
+}
+
+write_qts_proxy_basic() {
+    _port="$1"
+    cat >>"$APP_PROXY_CONF" <<EOF
+$PROXY_BEGIN
+RewriteEngine On
+RewriteRule ^/mihomo-qnap\$ /mihomo-qnap/ [R=302,L]
+ProxyPass /mihomo-qnap/ http://127.0.0.1:${_port}/ retry=0
+ProxyPassReverse /mihomo-qnap/ http://127.0.0.1:${_port}/
+$PROXY_END
+EOF
+}
+
+install_qts_proxy() {
+    [ -z "${QPKG_ROOT_OVERRIDE:-}" ] || return 0
+    [ "$(id -u 2>/dev/null)" = "0" ] || return 0
+    [ -x "$PANEL_PROXY" ] || return 0
+    _port="${MANAGER_LISTEN##*:}"
+    case "$_port" in
+      ''|*[!0-9]*) _port="9090" ;;
+    esac
+    [ -f "$APP_PROXY_CONF" ] || { : >"$APP_PROXY_CONF" && chmod 0644 "$APP_PROXY_CONF"; }
+    cp -p "$APP_PROXY_CONF" "$APP_PROXY_CONF.mihomobak" 2>/dev/null || return 0
+    strip_qts_proxy_block
+    write_qts_proxy_full "$_port"
+    if "$PANEL_PROXY" -t -f "$PANEL_CONF" >/dev/null 2>&1; then
+        rm -f "$APP_PROXY_CONF.mihomobak"
+        reload_qts_proxy
+        return 0
+    fi
+    cp -p "$APP_PROXY_CONF.mihomobak" "$APP_PROXY_CONF" 2>/dev/null || true
+    strip_qts_proxy_block
+    write_qts_proxy_basic "$_port"
+    if "$PANEL_PROXY" -t -f "$PANEL_CONF" >/dev/null 2>&1; then
+        rm -f "$APP_PROXY_CONF.mihomobak"
+        reload_qts_proxy
+        return 0
+    fi
+    mv -f "$APP_PROXY_CONF.mihomobak" "$APP_PROXY_CONF" 2>/dev/null || true
+    return 0
+}
+
+remove_qts_proxy() {
+    [ -z "${QPKG_ROOT_OVERRIDE:-}" ] || return 0
+    [ "$(id -u 2>/dev/null)" = "0" ] || return 0
+    [ -f "$APP_PROXY_CONF" ] || return 0
+    strip_qts_proxy_block
+    reload_qts_proxy
+}
+
 start_service() {
     if is_running; then
+        install_qts_proxy
         echo "$QPKG_NAME is already running."
         return 0
     fi
@@ -60,7 +144,7 @@ start_service() {
     fi
     # v1.1.0 stored runtime state directly in var/. Preserve it on upgrade,
     # while moving it behind a private directory.
-    for runtime_file in admin-auth.txt config.yaml controller-secret.txt kernel.log kernel.pid manager.log manager.pid source-mode.txt source-url.txt; do
+    for runtime_file in admin-auth.txt config.yaml controller-secret.txt kernel.log kernel.pid manager.log manager.pid panel-token.txt source-mode.txt source-url.txt; do
         if [ -e "$DATA_DIR/$runtime_file" ] && [ ! -e "$PRIVATE_DIR/$runtime_file" ]; then
             mv "$DATA_DIR/$runtime_file" "$PRIVATE_DIR/$runtime_file" || return 1
         fi
@@ -72,7 +156,7 @@ start_service() {
         return 1
     }
     [ -f "$DATA_DIR/ui/index.html" ] || {
-        echo "Zashboard files are missing."
+        echo "MetaCubeXD files are missing."
         return 1
     }
     umask 077
@@ -95,6 +179,7 @@ start_service() {
             break
         fi
         if manager_identity_matches && health_ready; then
+            install_qts_proxy
             echo "$QPKG_NAME manager started with PID $MANAGER_PID."
             return 0
         fi
@@ -110,6 +195,7 @@ start_service() {
 }
 
 stop_service() {
+    remove_qts_proxy
     if ! is_running; then
         rm -f "$PID_FILE"
         echo "$QPKG_NAME is not running."
